@@ -109,6 +109,24 @@ async fn main() {
     tracing_subscriber::fmt::init();
     bootlog::banner();
 
+    // Setup helper for hosts without a shell (e.g. a phone + Render free plan):
+    // set AW_SETUP_PASSWORD (and AW_PEPPER if you use one), deploy, copy the printed hash into
+    // AW_PASSWORD_HASH, then DELETE AW_SETUP_PASSWORD. The server does not start in this mode.
+    if let Ok(pw) = std::env::var("AW_SETUP_PASSWORD") {
+        match auth::make_hash_for(&pw) {
+            Ok(h) => {
+                println!(" [ OK ] Setup mode: hash created. Put the line below in AW_PASSWORD_HASH (the whole line, starting with $argon2id$):");
+                println!();
+                println!("{h}");
+                println!();
+                println!(" NEXT: 1) set AW_PASSWORD_HASH to the line above  2) DELETE AW_SETUP_PASSWORD  3) redeploy.");
+                println!(" The server does not start while AW_SETUP_PASSWORD is set.");
+            }
+            Err(e) => bootlog::fatal("Setup (AW_SETUP_PASSWORD)", &e, "use a password of at least 20 characters (and AW_PEPPER of 16+ characters, or unset)."),
+        }
+        std::process::exit(0);
+    }
+
     // 1) Required: AW_PASSWORD_HASH (AW_PEPPER is optional). Every problem is printed before giving up.
     let auth = auth::from_env_checked();
 

@@ -238,18 +238,22 @@ fn read_pepper() -> Result<Vec<u8>, String> {
     }
 }
 
-/// `aw-server --make-hash`: reads the password from stdin, prints the value for AW_PASSWORD_HASH.
-pub fn make_hash_from_stdin() -> Result<String, String> {
+/// Hash a password given directly (used by --make-hash and by the AW_SETUP_PASSWORD setup helper).
+pub fn make_hash_for(pw: &str) -> Result<String, String> {
     let pepper = read_pepper()?;
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| format!("could not read password from stdin: {e}"))?;
-    let pw = line.trim_end_matches(['\r', '\n']);
     if pw.len() < MIN_PASSWORD {
         return Err(format!("password must be at least {MIN_PASSWORD} characters (use a random one)"));
     }
     hash_to_phc(&pepper, pw)
+}
+
+/// `aw-server --make-hash`: reads the password from stdin, prints the value for AW_PASSWORD_HASH.
+pub fn make_hash_from_stdin() -> Result<String, String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("could not read password from stdin: {e}"))?;
+    make_hash_for(line.trim_end_matches(['\r', '\n']))
 }
 
 #[cfg(test)]
