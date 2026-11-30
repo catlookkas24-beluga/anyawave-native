@@ -1,0 +1,40 @@
+# ============================================================
+#  AnyaWave - application.yml  (Lavalink-style config)
+#  Edit, save, then RESTART AnyaWave for changes to apply.
+#
+#  Rules
+#  - An empty value ('') means "use the server's built-in default".
+#  - A real environment variable with the same target name
+#    (shown in the comment) always overrides this file.
+#    This is handy on Docker / Render.
+# ============================================================
+
+server:
+  port: 10000                  # -> PORT
+
+anyawave:
+  # Argon2id hash of your password (NOT the password itself).
+  # install.sh fills this in for you. To make a new one:
+  #   printf '%s' 'YOUR-PASSWORD-20+-CHARS' | ./aw-server --make-hash
+  password_hash: ''            # -> AW_PASSWORD_HASH  (required)
+
+  # Optional secret (16+ chars) mixed into the hash.
+  # Must be the same one used when the hash was created.
+  # Changing it later breaks every login -> make a new hash.
+  pepper: ''                   # -> AW_PEPPER
+
+  # Max number of hi-fi streams at once. '' = default.
+  hifi_max: ''                 # -> AW_HIFI_MAX
+
+  # Plugins to load, comma separated. '' = default (youtube,spotify,applemusic)
+  # SoundCloud is always on.  Example: 'youtube,spotify'
+  plugins: ''                  # -> AW_PLUGINS
+
+  # Apple Music storefront (us, th, jp, gb ...)
+  apple_country: us            # -> AW_APPLE_COUNTRY
+
+# Any other setting: add it here as NAME: value.
+# Everything under env: is passed to aw-server as an environment variable.
+env:
+  # RUST_LOG: info
+  # AW_SOMETHING: value
