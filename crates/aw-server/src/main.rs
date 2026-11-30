@@ -35,6 +35,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 mod auth;
 mod bootlog;
 mod filters;
+mod plugins;
 mod xfade;
 
 #[global_allocator]
@@ -149,6 +150,7 @@ async fn main() {
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4);
     bootlog::ok("Audio shards", &format!("{n} thread(s)"));
     let shards = Shards { tx: (0..n).map(|i| spawn_shard(&format!("aw-shard-{i}"), stop.clone()).tx).collect(), next: AtomicUsize::new(0) };
+    plugins::init();
     let app = Arc::new(App {
         auth,
         hifi_max,
@@ -185,7 +187,7 @@ async fn main() {
 async fn info() -> Json<Value> {
     Json(json!({"version":{"semver":"4.0.0","major":4,"minor":0,"patch":0},
         "buildTime":0,"git":{"branch":"main","commit":"dev","commitTime":0},"jvm":"n/a","lavaplayer":"n/a",
-        "sourceManagers":["http","soundcloud"],"filters":["volume","equalizer","karaoke","timescale","tremolo","vibrato","distortion","rotation","channelMix","lowPass","preamp","parametricEq","stereo","echo","reverb","compressor","limiter","preset"],"plugins":[],
+        "sourceManagers":plugins::source_managers(),"filters":["volume","equalizer","karaoke","timescale","tremolo","vibrato","distortion","rotation","channelMix","lowPass","preamp","parametricEq","stereo","echo","reverb","compressor","limiter","preset"],"plugins":plugins::describe(),
         "features":{"crossfade":true,"gapless":true}}))
 }
 
@@ -217,7 +219,11 @@ fn make_info(url: &str) -> Value {
            "title":title,"uri":url,"artworkUrl":null,"isrc":null,"sourceName":"http"})
 }
 fn make_track(info: Value, user_data: Value) -> Value {
-    json!({"encoded": B64.encode(info.to_string()), "info": info, "pluginInfo": {}, "userData": user_data})
+    // plugin tracks carry a hidden `aw` object (real playable URL); it stays inside `encoded` only
+    let mut shown = info.clone();
+    let aw = shown.as_object_mut().and_then(|o| o.remove("aw"));
+    let plugin_info = match &aw { Some(a) => json!({"source": a["src"], "audioFrom": a["via"]}), None => json!({}) };
+    json!({"encoded": B64.encode(info.to_string()), "info": shown, "pluginInfo": plugin_info, "userData": user_data})
 }
 
 fn sc_info(t: &aw_engine::sources::soundcloud::ScTrack) -> Value {
@@ -231,6 +237,7 @@ fn load_error(msg: String) -> Value { json!({"loadType":"error","data":{"message
 
 /// blocking (network): runs on the blocking pool
 fn load_identifier(id: &str) -> Value {
+    if let Some(v) = plugins::load(id) { return v; }   // plugins first (soundcloud, youtube, spotify, applemusic)
     use aw_engine::sources::soundcloud as sc;
     if let Some(q) = id.strip_prefix("scsearch:") {
         return match sc::search(q.trim(), 15) {
@@ -419,7 +426,7 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
                 if !(no_replace && p.track.is_some()) {
                     match B64.decode(enc.as_bytes()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
                         Some(info) => {
-                            let url = info["uri"].as_str().unwrap_or("").to_string();
+                            let url = plugins::play_url(&info);
                             let tv = make_track(info, user_data);
                             // playing + crossfade on => fade into it; otherwise hard replace as before
                             if !xfade::try_crossfade(p, &tv, start_ms) { start_track(p, &sess, url, tv, start_ms); }
