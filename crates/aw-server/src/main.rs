@@ -33,6 +33,7 @@ use std::{
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 mod auth;
+mod bootlog;
 mod filters;
 mod xfade;
 
@@ -92,24 +93,46 @@ fn unauthorized() -> (StatusCode, Json<Value>) { (StatusCode::UNAUTHORIZED, Json
 
 #[tokio::main]
 async fn main() {
-    // `aw-server --make-digest` (password on stdin) prints the value for AW_PASSWORD_DIGEST and exits.
-    if std::env::args().any(|a| a == "--make-digest") {
-        match auth::make_digest_from_stdin() {
+    // `aw-server --make-hash` (password on stdin) prints the value for AW_PASSWORD_HASH and exits.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--make-hash") {
+        match auth::make_hash_from_stdin() {
             Ok(h) => println!("{h}"),
             Err(e) => { eprintln!("{e}"); std::process::exit(1); }
         }
         return;
     }
+    if args.iter().any(|a| a == "--make-digest") {
+        eprintln!("--make-digest was replaced by --make-hash (Argon2id). Use: printf '%s' 'PASSWORD' | aw-server --make-hash   (optional: AW_PEPPER=... in front)");
+        std::process::exit(1);
+    }
     tracing_subscriber::fmt::init();
+    bootlog::banner();
+
+    // 1) Required: AW_PASSWORD_HASH (AW_PEPPER is optional). Every problem is printed before giving up.
+    let auth = auth::from_env_checked();
+
+    // 2) Optional settings
+    let hifi_max: usize = match std::env::var("AW_HIFI_MAX") {
+        Err(_) => { bootlog::ok("Hi-fi stream limit (AW_HIFI_MAX)", "not set, using default: 2 at once"); 2 }
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(n) if n > 0 => { bootlog::ok("Hi-fi stream limit (AW_HIFI_MAX)", &format!("{n} at once")); n }
+            _ => { bootlog::warn("Hi-fi stream limit (AW_HIFI_MAX)", &format!("invalid value '{v}', using default: 2 at once")); 2 }
+        },
+    };
+    let port = std::env::var("PORT").unwrap_or("2333".into());
+    let addr = format!("0.0.0.0:{port}");
+
+    // 3) Missing/invalid secret => stop here. No audio threads and no network port are opened.
+    bootlog::abort_if_failed();
+    let Some(auth) = auth else { std::process::exit(1) };
+
     let stop = Arc::new(AtomicBool::new(false));
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4);
+    bootlog::ok("Audio shards", &format!("{n} thread(s)"));
     let shards = Shards { tx: (0..n).map(|i| spawn_shard(&format!("aw-shard-{i}"), stop.clone()).tx).collect(), next: AtomicUsize::new(0) };
-    let hifi_max: usize = std::env::var("AW_HIFI_MAX").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(2);
     let app = Arc::new(App {
-        auth: match auth::Auth::from_env() {
-            Ok(a) => a,
-            Err(e) => { eprintln!("refusing to start: {e}"); std::process::exit(1); }
-        },
+        auth,
         hifi_max,
         hifi_slots: Arc::new(tokio::sync::Semaphore::new(hifi_max)),
         shards, sessions: Mutex::new(HashMap::new()), started: Instant::now(), counter: AtomicUsize::new(0),
@@ -130,9 +153,14 @@ async fn main() {
         .route("/debug/probe", get(debug_probe))
         .route("/debug/sc", get(debug_sc))
         .with_state(app);
-    let port = std::env::var("PORT").unwrap_or("2333".into());
-    let l = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.unwrap();
-    axum::serve(l, r).await.unwrap();
+    let l = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => bootlog::fatal("Network port", &format!("cannot listen on {addr}: {e}"), "make sure PORT is a free, valid port number."),
+    };
+    bootlog::ready(&addr);
+    if let Err(e) = axum::serve(l, r).await {
+        bootlog::fatal("HTTP server", &format!("stopped with an error: {e}"), "check the log lines above this one.");
+    }
 }
 
 // ------------------------------------------------------------------ simple endpoints
