@@ -1,5 +1,4 @@
-# Anya Wave Update summary 30/11/26
-
+# AnyaWave Update summary 30/11/26
 1. Password hashing upgraded to Argon2id
 
 	•	auth.rs now stores only an Argon2id hash (PHC string, random salt inside) in AW_PASSWORD_HASH. It replaces the old HMAC-SHA256 digest.
@@ -22,4 +21,37 @@
 	•	It also reports the hi-fi stream limit (AW_HIFI_MAX), audio shards and the listening address. A port bind failure now gives a clear message instead of a panic.
 
 Files changed: crates/aw-server/Cargo.toml (added argon2, getrandom), src/auth.rs, src/bootlog.rs (new), src/main.rs (mod bootlog; and a new main()).
-Status: untested (not compiled or run yet).
+Status: untested.
+4. Plugin system (no core restructure)
+	•	New plugins folder: crates/aw-server/src/plugins/ (mod.rs, util.rs, resolve.rs, soundcloud.rs, youtube.rs, spotify.rs, applemusic.rs).
+	•	Each plugin is one file. Add a new one by creating a file and adding one line in plugins/mod.rs.
+	•	AW_PLUGINS sets which plugins load (default: youtube, spotify, applemusic). SoundCloud is always on.
+	•	Startup log shows each loaded plugin as [ OK ] Plugin: <name>.
+
+5. Plugins
+	•	SoundCloud: audio stream and metadata (links, playlists, scsearch:).
+	•	YouTube: metadata only (videos, playlists, ytsearch:). Reads public pages, no API key.
+	•	Spotify: metadata only (track, album, playlist, artist links). Reads the public embed page, no API key. Playlists and albums return about the first 50 tracks. spsearch: is not supported.
+	•	Apple Music: metadata only (songs, albums, playlists, amsearch:). Uses the public iTunes lookup/search API. AW_APPLE_COUNTRY sets the storefront (default: us).
+
+6. How metadata-only tracks play
+	•	Each track keeps its original title, artist, cover and link.
+	•	A hidden token is stored inside the track. When playback starts, the engine finds the best SoundCloud match (title, artist, length) and plays that audio.
+	•	Matches are cached in memory (up to 500 entries).
+7. Engine and server changes
+	•	aw-engine/src/sources/mod.rs: adds a URL resolver hook and open_url().
+	•	aw-server/src/main.rs: loads plugins at startup, uses them in loadtracks, decodetrack and playback, and reports them in /v4/info.
+	•	aw-server/src/xfade.rs: updated to use the new track handoff events.
+	•	aw-server/Cargo.toml: adds ureq.
+
+8. Build fix
+	•	Build failed because the plugin mod.rs was copied over aw-engine/src/sources/mod.rs. Restored the correct engine file.
+	•	Build now passes.
+
+Known limits / not yet tested live
+	•	YouTube and Spotify use unofficial page reading. They can break when the site layout changes, and Render's IP may be blocked.
+	•	SoundCloud matching can pick the wrong version (remixes, same-name songs).
+	•	Full-length playback depends on SoundCloud having the full track. Preview-only results play 30 seconds.
+	•	Spotify search is not available.
+
+Status: builds on Render. Live plugin testing pending.
