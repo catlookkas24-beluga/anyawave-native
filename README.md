@@ -1,22 +1,25 @@
-# Anya Wave Update summary 24/11/26
+# Anya Wave Update summary 30/11/26
 
-1. DAVE (E2EE) is done, but untested
+1. Password hashing upgraded to Argon2id
 
-	•	Upgraded davey from 0.1 to 0.2. Version 0.1 switched keys immediately after a commit/welcome, which violates the protocol (it has to wait for op22), so audio could break up during epoch changes.
-	•	Rewrote dave.rs to use prepare_transition / execute_transition.
-	•	connection.rs: fixed the op21–31 ordering, added handling for op11/op13, removed the misplaced ready message in op24, and a failed commit now sends op31 and restarts the handshake.
-	•	gateway.rs: added opcodes 11 and 13.
+	•	auth.rs now stores only an Argon2id hash (PHC string, random salt inside) in AW_PASSWORD_HASH. It replaces the old HMAC-SHA256 digest.
+	•	AW_PEPPER is now optional. If set (16+ characters), it is used as the Argon2 secret input. If unset, the hash is a plain Argon2id hash.
+	•	Defaults for new hashes: 64 MiB memory, 3 iterations, parallelism 1. At startup, hashes that are not argon2id, or that are too weak (under 19 MiB or 2 iterations), are rejected.
+	•	Generate a hash with: printf '%s' 'PASSWORD' | aw-server --make-hash (add AW_PEPPER=... in front to use a pepper). Passwords must be at least 20 characters.
+	•	--make-digest was removed. AW_PASSWORD_DIGEST is ignored with a warning.
+	•	Speed: the first correct login runs Argon2id once. After that the server uses an in-memory, randomly keyed HMAC check, so later requests are instant and wrong passwords are rejected without running Argon2.
+	•	The pepper used to create the hash must match the one at runtime. Adding, removing or changing AW_PEPPER later makes every login fail, so create a new hash.
 
-2. Password system that never stores plaintext
+2. Safe startup
 
-	•	New file auth.rs: the server stores only HMAC-SHA256(pepper, password) and compares it in constant time.
-	•	Removed the youshallnotpass default. If the variables aren't set, the server refuses to start.
-	•	Passwords must be at least 20 characters.
-	•	Generate the value with aw-server --make-digest.
-	•	The full main.rs now uses this system, including /hifi/stream and /debug/*.
-3. Hi-fi stream concurrency limit: done, untested
+	•	The server refuses to start if AW_PASSWORD_HASH is missing or invalid, or if AW_PEPPER is set but shorter than 16 characters. There is no default password.
+	•	All problems are reported together, and no audio threads or network port are opened before the checks pass.
 
-	•	New env var AW_HIFI_MAX (default 2). Extra requests get 503 with Retry-After: 5.
-	•	Slots are released when encoding finishes or the listener disconnects.
-	•	/v4/stats shows "hifi":{"active":N,"max":M}.
-	•	Set the value after measuring realtime_factor with /debug/probe on Render
+3. Readable startup log (new bootlog.rs)
+
+	•	A plain English checklist with [ OK ], [WARN] and [FAIL] lines. Each [FAIL] line includes a "How to fix" hint.
+	•	It shows the hash parameters, the pepper status and the time of one Argon2 check on this machine. Secrets are never printed.
+	•	It also reports the hi-fi stream limit (AW_HIFI_MAX), audio shards and the listening address. A port bind failure now gives a clear message instead of a panic.
+
+Files changed: crates/aw-server/Cargo.toml (added argon2, getrandom), src/auth.rs, src/bootlog.rs (new), src/main.rs (mod bootlog; and a new main()).
+Status: untested (not compiled or run yet).
