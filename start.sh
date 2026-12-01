@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# AnyaWave launcher: reads application.yml, exports the settings
-# as environment variables, then starts aw-server.
+# AnyaWave launcher: reads application.yml, exports the settings as environment variables,
+# makes a password on the very first start, then starts aw-server.
+#   ./start.sh          normal start
+#   ./start.sh --init   only make the password (if none yet) and exit
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -51,6 +53,26 @@ if [ -f "$CONFIG" ]; then
       anyawave.hifi_max)      set_default AW_HIFI_MAX "$val" ;;
       anyawave.plugins)       set_default AW_PLUGINS "$val" ;;
       anyawave.apple_country) set_default AW_APPLE_COUNTRY "$val" ;;
+      anyawave.auth_max_fails) set_default AW_AUTH_MAX_FAILS "$val" ;;
+      anyawave.auth_lock_seconds) set_default AW_AUTH_LOCK_SECS "$val" ;;
+      sources.mode)                  set_default AW_MODE "$val" ;;
+      sources.soundcloud_mode)          set_default AW_SOUNDCLOUD_MODE "$val" ;;
+      sources.soundcloud_client_id)     set_default AW_SOUNDCLOUD_CLIENT_ID "$val" ;;
+      sources.soundcloud_client_secret) set_default AW_SOUNDCLOUD_CLIENT_SECRET "$val" ;;
+      sources.spotify_mode)          set_default AW_SPOTIFY_MODE "$val" ;;
+      sources.spotify_client_id)     set_default AW_SPOTIFY_CLIENT_ID "$val" ;;
+      sources.spotify_client_secret) set_default AW_SPOTIFY_CLIENT_SECRET "$val" ;;
+      sources.spotify_market)        set_default AW_SPOTIFY_MARKET "$val" ;;
+      sources.spotify_max_tracks)    set_default AW_SPOTIFY_MAX_TRACKS "$val" ;;
+      sources.youtube_mode)          set_default AW_YOUTUBE_MODE "$val" ;;
+      sources.youtube_api_key)       set_default AW_YOUTUBE_API_KEY "$val" ;;
+      sources.youtube_max_tracks)    set_default AW_YOUTUBE_MAX_TRACKS "$val" ;;
+      sources.apple_mode)            set_default AW_APPLE_MODE "$val" ;;
+      sources.apple_developer_token) set_default AW_APPLE_DEVELOPER_TOKEN "$val" ;;
+      sources.apple_team_id)         set_default AW_APPLE_TEAM_ID "$val" ;;
+      sources.apple_key_id)          set_default AW_APPLE_KEY_ID "$val" ;;
+      sources.apple_private_key_file) set_default AW_APPLE_PRIVATE_KEY_FILE "$val" ;;
+      sources.apple_max_tracks)      set_default AW_APPLE_MAX_TRACKS "$val" ;;
       env.*)                  set_default "${key#env.}" "$val" ;;
     esac
   done < <(awk "$AWK_PROG" "$CONFIG")
@@ -59,4 +81,53 @@ else
   echo "[WARN] Config file not found: $CONFIG (using environment variables only)"
 fi
 
+# ---------- first start: make a password for the user ----------
+ensure_password() {
+  if [ -n "${AW_PASSWORD_HASH:-}" ]; then
+    echo "[ OK ] Password: already set"
+    return 0
+  fi
+  local pass out hash saved=0
+  pass="$( set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 )"
+  out="$(printf '%s' "$pass" | "$BIN" --make-hash 2>&1 || true)"
+  hash="$(printf '%s\n' "$out" | grep -o '\$argon2id\$[^[:space:]]*' | tail -n1 || true)"
+  if [ "${#pass}" -lt 20 ] || [ -z "$hash" ]; then
+    echo "[FAIL] Could not make a password hash automatically:" >&2
+    echo "$out" >&2
+    return 1
+  fi
+  export AW_PASSWORD_HASH="$hash"
+
+  # save only the hash into application.yml (when this place can keep files)
+  if [ -f "$CONFIG" ] && [ -w "$CONFIG" ] && [ -w "$(dirname "$CONFIG")" ] && grep -q '^[[:space:]]*password_hash:' "$CONFIG"; then
+    if H="$hash" awk '
+      /^[ \t]*password_hash:/ { print "  password_hash: \047" ENVIRON["H"] "\047   # -> AW_PASSWORD_HASH (made on first start)"; next }
+      { print }
+    ' "$CONFIG" > "$CONFIG.tmp" && mv "$CONFIG.tmp" "$CONFIG"; then
+      chmod 600 "$CONFIG" 2>/dev/null || true
+      saved=1
+    fi
+  fi
+
+  echo
+  echo "=============================================================="
+  echo " FIRST START - a password was made for you"
+  echo
+  echo "   PASSWORD:  $pass"
+  echo
+  echo " DO NOT SHARE IT. Your bot sends this password to connect."
+  if [ "$saved" -eq 1 ]; then
+    echo " It is shown only this once (only its hash is saved in the file)."
+  else
+    echo " This place cannot save files, so a NEW password is made on every"
+    echo " restart. To keep THIS one, set this environment variable now:"
+    echo "   AW_PASSWORD_HASH='$hash'"
+  fi
+  echo "=============================================================="
+  echo
+}
+
+ensure_password
+
+if [ "${1:-}" = "--init" ]; then exit 0; fi
 exec "$BIN" "$@"

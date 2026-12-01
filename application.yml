@@ -14,7 +14,8 @@ server:
 
 anyawave:
   # Argon2id hash of your password (NOT the password itself).
-  # install.sh fills this in for you. To make a new one:
+  # Leave it empty: on the first start AnyaWave makes a password, prints it ONCE (do not share it)
+  # and saves only the hash here. To use your own password instead:
   #   printf '%s' 'YOUR-PASSWORD-20+-CHARS' | ./aw-server --make-hash
   password_hash: ''            # -> AW_PASSWORD_HASH  (required)
 
@@ -22,6 +23,12 @@ anyawave:
   # Must be the same one used when the hash was created.
   # Changing it later breaks every login -> make a new hash.
   pepper: ''                   # -> AW_PEPPER
+
+  # Wrong-password protection (answers 429 Too Many Requests while locked).
+  # Locks an address after this many wrong passwords within 10 minutes. '' = 5
+  auth_max_fails: ''           # -> AW_AUTH_MAX_FAILS
+  # First lock length in seconds; each repeat doubles it, up to 1 hour. '' = 300 (5 minutes)
+  auth_lock_seconds: ''        # -> AW_AUTH_LOCK_SECS
 
   # Max number of hi-fi streams at once. '' = default.
   hifi_max: ''                 # -> AW_HIFI_MAX
@@ -32,6 +39,39 @@ anyawave:
 
   # Apple Music storefront (us, th, jp, gb ...)
   apple_country: us            # -> AW_APPLE_COUNTRY
+
+# Official API vs unofficial (public pages) for each music service.
+#   mode: auto       -> official API when its key is set, otherwise the unofficial way;
+#                       and if an official call fails, the unofficial way is tried
+#   mode: official   -> official API only (needs the key)
+#   mode: unofficial -> public pages only (no key, old behaviour)
+# SoundCloud has the same switch; its official API needs an app's client id + secret.
+# Per-service mode overrides the global one. Empty = use the global mode.
+# Keep this file private (chmod 600): it holds your keys.
+sources:
+  mode: auto                   # -> AW_MODE
+
+  soundcloud_mode: ''          # -> AW_SOUNDCLOUD_MODE
+  soundcloud_client_id: ''     # -> AW_SOUNDCLOUD_CLIENT_ID     (SoundCloud for Developers, register an app)
+  soundcloud_client_secret: '' # -> AW_SOUNDCLOUD_CLIENT_SECRET
+
+  spotify_mode: ''             # -> AW_SPOTIFY_MODE
+  spotify_client_id: ''        # -> AW_SPOTIFY_CLIENT_ID      (developer.spotify.com/dashboard)
+  spotify_client_secret: ''    # -> AW_SPOTIFY_CLIENT_SECRET
+  spotify_market: ''           # -> AW_SPOTIFY_MARKET         (2 letters, default US)
+  spotify_max_tracks: ''       # -> AW_SPOTIFY_MAX_TRACKS     (default 300)
+
+  youtube_mode: ''             # -> AW_YOUTUBE_MODE
+  youtube_api_key: ''          # -> AW_YOUTUBE_API_KEY        (Google Cloud: enable YouTube Data API v3)
+  youtube_max_tracks: ''       # -> AW_YOUTUBE_MAX_TRACKS     (default 200)
+
+  apple_mode: ''               # -> AW_APPLE_MODE
+  apple_developer_token: ''    # -> AW_APPLE_DEVELOPER_TOKEN  (a JWT you made yourself; optional)
+  # ...or let AnyaWave sign and renew the token itself from your MusicKit key:
+  apple_team_id: ''            # -> AW_APPLE_TEAM_ID          (10 characters, Apple Developer account)
+  apple_key_id: ''             # -> AW_APPLE_KEY_ID           (10 characters, the key's id)
+  apple_private_key_file: ''   # -> AW_APPLE_PRIVATE_KEY_FILE (path of AuthKey_XXXXXXXXXX.p8)
+  apple_max_tracks: ''         # -> AW_APPLE_MAX_TRACKS       (default 300)
 
 # Any other setting: add it here as NAME: value.
 # Everything under env: is passed to aw-server as an environment variable.

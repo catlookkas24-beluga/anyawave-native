@@ -91,32 +91,14 @@ ok "Installed to $DIR"
 
 # ---------- 6. config + first password ----------
 CONF="$DIR/application.yml"
-NEW_PASS=""
 if [ ! -f "$CONF" ]; then
   [ -f "$SRC/application.yml" ] || fail "application.yml template is missing from the repo."
   cp "$SRC/application.yml" "$CONF"
   ok "Created $CONF"
 fi
 
-if ! grep -q 'argon2id' "$CONF"; then
-  NEW_PASS="$( set +o pipefail; openssl rand -base64 64 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c 32 )"
-  if [ "${#NEW_PASS}" -lt 20 ]; then
-    NEW_PASS="$( set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 )"
-  fi
-  HASH_OUT="$(printf '%s' "$NEW_PASS" | "$DIR/aw-server" --make-hash 2>&1 || true)"
-  HASH="$(printf '%s\n' "$HASH_OUT" | grep -o '\$argon2id\$[^[:space:]]*' | tail -n1 || true)"
-  if [ -z "$HASH" ]; then
-    echo "$HASH_OUT" >&2
-    fail "Could not create the password hash. Run: printf '%s' 'PASSWORD' | $DIR/aw-server --make-hash"
-  fi
-  H="$HASH" awk '
-    /^[ \t]*password_hash:/ { print "  password_hash: \047" ENVIRON["H"] "\047   # -> AW_PASSWORD_HASH (required)"; next }
-    { print }
-  ' "$CONF" > "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
-  ok "Password hash written to application.yml"
-else
-  ok "Existing password hash kept"
-fi
+# makes the first password (and prints it once) when the config has none yet
+"$DIR/start.sh" --init || fail "Could not create the first password."
 chmod 600 "$CONF"
 
 # ---------- 7. optional systemd service ----------
@@ -154,11 +136,6 @@ echo
 echo "=============================================================="
 echo " AnyaWave is installed:  $DIR"
 echo " Config file:            $CONF   (restart after editing)"
-if [ -n "$NEW_PASS" ]; then
-  echo
-  echo " YOUR PASSWORD (shown only once, save it now):"
-  echo "   $NEW_PASS"
-fi
 echo
 if [ "$WANT_SERVICE" -eq 1 ]; then
   echo " Manage:  sudo systemctl restart|stop|status anyawave"
