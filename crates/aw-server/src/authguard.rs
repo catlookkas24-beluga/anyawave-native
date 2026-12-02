@@ -1,19 +1,14 @@
 //! Wrong-password protection: after too many wrong passwords from one address, answer 429 for a while.
 //!
 //! How it works: a middleware around the whole router. Before the request reaches the real handler it checks
-//! whether the caller's address is locked (-> 429 with a Retry-After header, no Argon2 work is done at all).
-//! After the handler it looks at the answer: 401 = wrong password -> counted. A request that sent an
-//! Authorization header and was NOT refused clears the counter.
+//! whether the caller's address is locked (-> 429 with a Retry-After header, no password work is done at all).
+//! After the handler it looks at the answer: 401 = wrong password -> counted.
+//! Failures are forgotten after 10 minutes of quiet. (A successful request does NOT clear them: some endpoints
+//! such as /version are public, so a success there would let an attacker reset the counter.)
 //!
 //! Defaults (change with environment variables / application.yml):
 //!   AW_AUTH_MAX_FAILS  5     wrong passwords allowed within 10 minutes
 //!   AW_AUTH_LOCK_SECS  300   first lock = 5 minutes; every repeat doubles it, up to 1 hour
-//!
-//! Wiring (crates/aw-server/src/main.rs), two lines:
-//!   mod authguard;
-//!   ... let app = Router::new() ...routes... .layer(axum::middleware::from_fn(authguard::login_guard));
-//! Optional, gives the real peer address when there is no proxy header:
-//!   axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
 //!
 //! Address of the caller: the LAST entry of X-Forwarded-For (the one the platform's own proxy added, so a client
 //! cannot dodge the limit by sending a fake header), else the peer address, else one shared bucket.
@@ -95,19 +90,17 @@ impl LoginGuard {
             eprintln!("[WARN] auth: {ip} locked for {} s after {} wrong passwords", lock.as_secs(), self.max_fails);
         }
     }
-
-    /// a correct password: forget the failures (a running lock is left alone)
-    pub fn ok(&self, ip: &str) {
-        let now = Instant::now();
-        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        let locked = g.get(ip).and_then(|e| e.locked_until).map(|u| u > now).unwrap_or(false);
-        if !locked { g.remove(ip); }
-    }
 }
 
 fn guard() -> &'static LoginGuard {
     static G: OnceLock<LoginGuard> = OnceLock::new();
     G.get_or_init(LoginGuard::from_env)
+}
+
+/// one line for the startup checklist
+pub fn describe() -> String {
+    let g = guard();
+    format!("{} wrong passwords in 10 min -> HTTP 429 for {} s (doubles each time, max 1 h)", g.max_fails, g.base_lock.as_secs())
 }
 
 fn client_ip(req: &Request) -> String {
@@ -140,13 +133,9 @@ pub async fn login_guard(req: Request, next: Next) -> Response {
     if let Err(wait) = g.check(&ip) {
         return too_many(wait);
     }
-    let had_password = req.headers().contains_key(header::AUTHORIZATION);
     let res = next.run(req).await;
-    let s = res.status();
-    if s == StatusCode::UNAUTHORIZED {
+    if res.status() == StatusCode::UNAUTHORIZED {
         g.fail(&ip);
-    } else if had_password && !s.is_server_error() {
-        g.ok(&ip);
     }
     res
 }

@@ -7,13 +7,18 @@
 //! a plain standard Argon2id hash (still strong, random salt inside).
 //! Lavalink clients still send the password in plaintext over the wire: run the server over HTTPS/WSS.
 //!
-//! Setup:
+//! EASIEST SETUP: set nothing. If AW_PASSWORD_HASH is not set, the server makes a random 32-character password
+//! on start, prints it once in the log (with a "do not share" warning) and accepts it. It lives only in memory,
+//! so after a restart a NEW password is made, unless you copy the printed `$argon2id$...` line into
+//! AW_PASSWORD_HASH to keep it.
+//!
+//! Own password:
 //!   printf '%s' '<password>' | aw-server --make-hash                                  (no pepper)
 //!   printf '%s' '<password>' | AW_PEPPER=<random, >= 16 chars> aw-server --make-hash   (with pepper)
 //!   -> put the printed `$argon2id$...` string in AW_PASSWORD_HASH (wrap it in single quotes in a shell:
 //!      it contains `$`), put the same password in your Lavalink client.
 //!
-//! The server refuses to start unless AW_PASSWORD_HASH is set and valid. There is no default password.
+//! If AW_PASSWORD_HASH is set but not valid, the server refuses to start (remove it to get an automatic password).
 //! The pepper used to create the hash must be used at runtime too: adding, removing or changing
 //! AW_PEPPER later invalidates the hash (every login fails), so generate a new hash.
 //!
@@ -35,6 +40,8 @@ type HmacSha256 = Hmac<Sha256>;
 const MIN_PEPPER: usize = 16;
 const MIN_PASSWORD: usize = 20;
 const MAX_PRESENTED: usize = 1024;
+const GENERATED_LEN: usize = 32;
+const PW_ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 // Parameters used by `--make-hash` (OWASP-style: strong, still fine on a small server).
 const HASH_M_KIB: u32 = 65_536; // 64 MiB
@@ -48,7 +55,8 @@ const MAX_M_KIB: u32 = 1_048_576; // 1 GiB
 
 const FIX_PEPPER: &str = "use a pepper of at least 16 characters, or remove AW_PEPPER entirely (it is optional). \
 If you change it, you must create a new hash.";
-const FIX_HASH: &str = "create it with: printf '%s' 'YOUR_PASSWORD' | aw-server --make-hash   (add AW_PEPPER=... in front \
+const FIX_HASH: &str = "delete AW_PASSWORD_HASH and the server makes a password for you (printed once in this log). \
+Or create your own hash with: printf '%s' 'YOUR_PASSWORD' | aw-server --make-hash   (add AW_PEPPER=... in front \
 if you use a pepper), then put the printed $argon2id$... line in AW_PASSWORD_HASH.";
 
 pub struct HashInfo {
@@ -97,6 +105,28 @@ fn hash_to_phc(pepper: &[u8], pw: &str) -> Result<String, String> {
     let params = Params::new(HASH_M_KIB, HASH_T, HASH_P, Some(HASH_LEN)).map_err(|e| format!("bad Argon2 parameters: {e}"))?;
     let out = hash_raw(pepper, params, Version::V0x13, pw.as_bytes(), &salt, HASH_LEN)?;
     Ok(format!("$argon2id$v=19$m={HASH_M_KIB},t={HASH_T},p={HASH_P}${}${}", B64.encode(salt), B64.encode(out)))
+}
+
+/// random password from letters and digits (no modulo bias: bytes >= 248 are skipped, 248 = 62 * 4)
+fn random_password(len: usize) -> Result<String, String> {
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 64];
+    while out.len() < len {
+        getrandom::getrandom(&mut buf).map_err(|e| format!("could not get random bytes: {e}"))?;
+        for b in buf {
+            if b < 248 && out.len() < len {
+                out.push(PW_ALPHABET[(b % 62) as usize] as char);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// (password, hash) for the automatic first-start password
+fn make_password_and_hash(pepper: &[u8]) -> Result<(String, String), String> {
+    let pw = random_password(GENERATED_LEN)?;
+    let hash = hash_to_phc(pepper, &pw)?;
+    Ok((pw, hash))
 }
 
 /// Validate an AW_PASSWORD_HASH value (format, algorithm, strength). Does not need the pepper.
@@ -166,8 +196,31 @@ impl Auth {
 }
 
 // ------------------------------------------------------------------ startup
+/// The box that shows the automatic password (once) in the log.
+fn print_generated(pw: &str, hash: &str, with_pepper: bool) {
+    println!();
+    println!("==============================================================");
+    println!(" FIRST START - no password was set, so one was made for you");
+    println!();
+    println!("   PASSWORD:  {pw}");
+    println!();
+    println!(" DO NOT SHARE IT. Your bot (Lavalink client) sends this password to connect.");
+    println!(" It is shown only once and kept only in memory: after a restart a NEW");
+    println!(" password is made. To keep this one, set AW_PASSWORD_HASH to the line below");
+    println!(" (the whole line, starting with $argon2id$):");
+    println!();
+    println!("{hash}");
+    if with_pepper {
+        println!();
+        println!(" Keep AW_PEPPER exactly as it is now: this hash only works with it.");
+    }
+    println!("==============================================================");
+    println!();
+}
+
 /// Reads AW_PEPPER and AW_PASSWORD_HASH and prints one readable line for each.
-/// Returns None if anything is missing or invalid; the caller then calls `bootlog::abort_if_failed()`.
+/// No AW_PASSWORD_HASH = a random password is made and printed once.
+/// Returns None if anything is invalid; the caller then calls `bootlog::abort_if_failed()`.
 pub fn from_env_checked() -> Option<Auth> {
     // Pepper is optional: unset/empty = no pepper. If it is set, it must be long enough.
     let pepper: Option<Vec<u8>> = match std::env::var("AW_PEPPER") {
@@ -185,12 +238,24 @@ pub fn from_env_checked() -> Option<Auth> {
         }
     };
 
+    // (password, hash) when the server had to make a password itself
+    let mut generated: Option<(String, String)> = None;
     let phc = match std::env::var("AW_PASSWORD_HASH") {
         Ok(h) if !h.trim().is_empty() => Some(h.trim().to_string()),
-        _ => {
-            bootlog::fail("Password hash (AW_PASSWORD_HASH)", "NOT SET", FIX_HASH);
-            None
-        }
+        _ => match &pepper {
+            Some(pp) => match make_password_and_hash(pp) {
+                Ok((pw, h)) => {
+                    bootlog::warn("Password hash (AW_PASSWORD_HASH)", "not set: a password was made for you (see the box below)");
+                    generated = Some((pw, h.clone()));
+                    Some(h)
+                }
+                Err(e) => {
+                    bootlog::fail("Password hash (AW_PASSWORD_HASH)", &e, FIX_HASH);
+                    None
+                }
+            },
+            None => None, // the pepper problem is already reported above
+        },
     };
 
     if std::env::var("AW_PASSWORD_DIGEST").is_ok() {
@@ -213,6 +278,10 @@ pub fn from_env_checked() -> Option<Auth> {
 
     let (Some(pepper), Some(phc), Some(_)) = (pepper, phc, info) else { return None };
     let auth = Auth::build(pepper, phc);
+    if let Some((pw, _)) = &generated {
+        // we know this password already: the first login needs no Argon2 run
+        let _ = auth.fast.set(fast_digest(&auth.session_key, pw.as_bytes()));
+    }
 
     // Time one verification so the operator knows what a login costs on this machine.
     let t0 = Instant::now();
@@ -225,6 +294,9 @@ pub fn from_env_checked() -> Option<Auth> {
     }
     let mode = if auth.pepper.is_empty() { "Argon2id, no pepper" } else { "Argon2id + pepper" };
     bootlog::ok("Authentication", &format!("ready ({mode}; plaintext password is never stored)"));
+    if let Some((pw, hash)) = generated {
+        print_generated(&pw, &hash, !auth.pepper.is_empty());
+    }
     Some(auth)
 }
 
@@ -315,5 +387,18 @@ mod tests {
         assert!(inspect("garbage").is_err());
         assert!(inspect("$argon2i$v=19$m=65536,t=3,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA").is_err()); // not argon2id
         assert!(inspect(&phc_fast("0123456789abcdef", "x")).is_err()); // too weak
+    }
+
+    #[test]
+    fn generated_password_works_and_is_random() {
+        let (pw, hash) = make_password_and_hash(b"").unwrap();
+        assert_eq!(pw.len(), GENERATED_LEN);
+        assert!(pw.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert!(inspect(&hash).is_ok());
+        let a = Auth::build(Vec::new(), hash);
+        assert!(a.check(&pw));
+        assert!(!a.check("not the generated password at all"));
+        let (pw2, _) = make_password_and_hash(b"").unwrap();
+        assert_ne!(pw, pw2);
     }
 }

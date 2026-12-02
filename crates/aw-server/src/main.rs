@@ -33,6 +33,7 @@ use std::{
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 mod auth;
+mod authguard;
 mod bootlog;
 mod filters;
 mod plugins;
@@ -113,6 +114,7 @@ async fn main() {
     // Setup helper for hosts without a shell (e.g. a phone + Render free plan):
     // set AW_SETUP_PASSWORD (and AW_PEPPER if you use one), deploy, copy the printed hash into
     // AW_PASSWORD_HASH, then DELETE AW_SETUP_PASSWORD. The server does not start in this mode.
+    // (Even easier: set nothing, and the server makes a password for you on start - see auth.rs.)
     if let Ok(pw) = std::env::var("AW_SETUP_PASSWORD") {
         match auth::make_hash_for(&pw) {
             Ok(h) => {
@@ -128,7 +130,8 @@ async fn main() {
         std::process::exit(0);
     }
 
-    // 1) Required: AW_PASSWORD_HASH (AW_PEPPER is optional). Every problem is printed before giving up.
+    // 1) AW_PASSWORD_HASH (AW_PEPPER is optional). Not set = a password is made and printed once.
+    //    Every problem is printed before giving up.
     let auth = auth::from_env_checked();
 
     // 2) Optional settings
@@ -141,6 +144,7 @@ async fn main() {
     };
     let port = std::env::var("PORT").unwrap_or("2333".into());
     let addr = format!("0.0.0.0:{port}");
+    bootlog::ok("Wrong-password lock", &authguard::describe());
 
     // 3) Missing/invalid secret => stop here. No audio threads and no network port are opened.
     bootlog::abort_if_failed();
@@ -172,13 +176,15 @@ async fn main() {
         .route("/hifi/stream", get(hifi_stream))
         .route("/debug/probe", get(debug_probe))
         .route("/debug/sc", get(debug_sc))
-        .with_state(app);
+        .with_state(app)
+        // wrong passwords (any 401) are counted per address; too many -> 429 for a while
+        .layer(axum::middleware::from_fn(authguard::login_guard));
     let l = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => bootlog::fatal("Network port", &format!("cannot listen on {addr}: {e}"), "make sure PORT is a free, valid port number."),
     };
     bootlog::ready(&addr);
-    if let Err(e) = axum::serve(l, r).await {
+    if let Err(e) = axum::serve(l, r.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
         bootlog::fatal("HTTP server", &format!("stopped with an error: {e}"), "check the log lines above this one.");
     }
 }
@@ -506,13 +512,16 @@ async fn ws_loop(app: Arc<App>, uid: u64, mut s: WebSocket) {
 }
 
 // ------------------------------------------------------------------ pipeline self-test
-async fn debug_probe(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
-    if !app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or("")) {
-        return Json(json!({"error":"unauthorized: add &key=<password>"}));
-    }
-    let Some(url) = q.get("url").cloned() else { return Json(json!({"error":"missing &url="})) };
+// A wrong key answers 401 (not 200) so the wrong-password lock in authguard.rs counts it.
+fn bad_key() -> (StatusCode, Json<Value>) {
+    (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized: add &key=<password>"})))
+}
+
+async fn debug_probe(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
+    if !app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or("")) { return bad_key(); }
+    let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, Json(json!({"error":"missing &url="}))) };
     let secs: u64 = q.get("secs").and_then(|s| s.parse().ok()).unwrap_or(10).clamp(1, 60);
-    Json(tokio::task::spawn_blocking(move || probe(url, secs)).await.unwrap_or_else(|e| json!({"error": e.to_string()})))
+    (StatusCode::OK, Json(tokio::task::spawn_blocking(move || probe(url, secs)).await.unwrap_or_else(|e| json!({"error": e.to_string()}))))
 }
 
 fn probe(url: String, secs: u64) -> Value {
@@ -616,11 +625,9 @@ async fn hifi_stream(State(app): State<Arc<App>>, Query(q): Query<HashMap<String
 
 // ------------------------------------------------------------------ SoundCloud diagnostics
 /// GET /debug/sc?key=<password>&url=<soundcloud link>  -> which step works / fails
-async fn debug_sc(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
-    if !app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or("")) {
-        return Json(json!({"error": "add &key=<password>"}));
-    }
-    let Some(url) = q.get("url").cloned() else { return Json(json!({"error": "missing &url="})) };
-    Json(tokio::task::spawn_blocking(move || aw_engine::sources::soundcloud::diagnose(&url)).await
-        .unwrap_or_else(|e| json!({"error": e.to_string()})))
+async fn debug_sc(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
+    if !app.auth.check(q.get("key").map(|k| k.as_str()).unwrap_or("")) { return bad_key(); }
+    let Some(url) = q.get("url").cloned() else { return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing &url="}))) };
+    (StatusCode::OK, Json(tokio::task::spawn_blocking(move || aw_engine::sources::soundcloud::diagnose(&url)).await
+        .unwrap_or_else(|e| json!({"error": e.to_string()}))))
 }
