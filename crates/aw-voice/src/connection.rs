@@ -82,7 +82,11 @@ struct Conn {
 enum Ev { Stop, Beat, Msg(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>) }
 
 async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerSlot>, events: UnboundedSender<VoiceEvent>, h: VoiceHandle) -> Result<(), Fail> {
-    let host = p.endpoint.trim_start_matches("wss://").split(':').next().unwrap_or("").to_string();
+    // FIX: keep the port. Discord's voice endpoint looks like "c-mad01-9952e77e.discord.media:2096".
+    // The old code cut the port off (`.split(':').next()`), so the socket went to :443, which does not know
+    // this session -> close code 4006 "Session is no longer valid" on every identify.
+    let host = p.endpoint.trim_start_matches("wss://").split('/').next().unwrap_or("").to_string();
+    if host.is_empty() { return Err((1006u16, "connect: empty voice endpoint".to_string())); }
     let (ws, _) = connect_async(format!("wss://{host}/?v=8")).await.map_err(|e| (1006u16, format!("connect: {e}")))?;
     tracing::info!("voice[{}] websocket connected to {host}", p.guild_id);
     let (tx, mut rx) = ws.split();
