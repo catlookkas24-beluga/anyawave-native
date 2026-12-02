@@ -20,7 +20,9 @@ impl Plugin for SoundCloud {
     fn handles(&self, id: &str) -> bool { id.starts_with("scsearch:") || sc::is_soundcloud(id) }
     fn load(&self, id: &str) -> Result<Loaded, String> {
         if let Some(q) = id.strip_prefix("scsearch:") {
-            let v = sc::search(q.trim(), 15)?;
+            // ask for extra results: DRM-only tracks are dropped, so ~15 playable ones are likely to remain
+            let mut v = sc::search_streamable(q.trim(), 25)?;
+            v.truncate(15);
             return Ok(Loaded::Search(v.iter().map(sc_track).collect()));
         }
         match sc::resolve(id)? {

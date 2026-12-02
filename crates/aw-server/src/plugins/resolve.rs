@@ -114,11 +114,14 @@ fn find_soundcloud(src: &str, title: &str, author: &str, len_ms: u64) -> Result<
     let full = norm(&format!("{title} {author}"));
     let q = if artist.is_empty() { song.clone() } else { format!("{artist} {song}") };
 
-    let mut cands = sc::search(&q, 10)?;
-    if cands.is_empty() && !artist.is_empty() { cands = sc::search(&song, 10)?; }
+    // FIX: only consider candidates that actually have a playable (non-DRM) stream, and look at more
+    // results because some are filtered out. Before, the best-scoring track could be an encrypted-only
+    // upload -> "soundcloud: no MP3 stream" at playback time.
+    let mut cands = sc::search_streamable(&q, 20)?;
+    if cands.is_empty() && !artist.is_empty() { cands = sc::search_streamable(&song, 20)?; }
     let best = cands.iter().map(|c| (score(c, &song, &artist, &full, len_ms), c)).max_by_key(|(s, _)| *s);
     match best {
         Some((s, c)) if s >= 25 => Ok(c.permalink.clone()),
-        _ => Err(format!("no matching SoundCloud track found for \"{q}\"")),
+        _ => Err(format!("no playable SoundCloud match found for \"{q}\"")),
     }
 }
