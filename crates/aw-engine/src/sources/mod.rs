@@ -1,6 +1,7 @@
 //! Audio sources: plain HTTP(S) (seekable via Range requests) and SoundCloud (search / resolve / stream).
 //! Plugins can register ONE URL resolver (see `set_url_resolver`): it may rewrite a special URL into a playable one
 //! right before it is opened (used to match Spotify / YouTube / Apple Music metadata to a SoundCloud track).
+pub mod fmp4;
 pub mod hls;
 pub mod http;
 pub mod soundcloud;
@@ -35,6 +36,7 @@ pub fn open_url(u: &str) -> Result<(Box<dyn MediaSource>, Option<String>), Strin
     if soundcloud::is_soundcloud(u) {
         match soundcloud::stream_for_permalink(&agent, u)? {
             Stream::Progressive(url) => Ok((Box::new(http::HttpSource::open(agent, &url)?), Some("mp3".into()))),
+            // ext is "mp3" for MP3-over-HLS and "aac" for AAC-over-HLS (hls.rs turns the fMP4 fragments into ADTS)
             Stream::Hls { url, ext } => Ok((Box::new(ReadOnlySource::new(hls::HlsReader::open(agent, &url)?)), Some(ext.into()))),
         }
     } else {
