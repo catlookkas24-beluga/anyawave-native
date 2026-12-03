@@ -42,6 +42,10 @@ mod xfade;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Lavalink protocol level this server speaks (REST + WebSocket v4, voice with DAVE = 4.2.0).
+/// Shown by /version and /v4/info so clients do not warn about "older than 4.2.0".
+const API_VERSION: &str = "4.2.0";
+
 // ------------------------------------------------------------------ state
 struct Shards { tx: Vec<Sender<Box<dyn Tickable>>>, next: AtomicUsize }
 impl Shards {
@@ -162,7 +166,7 @@ async fn main() {
         shards, sessions: Mutex::new(HashMap::new()), started: Instant::now(), counter: AtomicUsize::new(0),
     });
     let r = Router::new()
-        .route("/version", get(|| async { "4.0.0-anyawave" }))
+        .route("/version", get(|| async { format!("{API_VERSION}-anyawave") }))
         .route("/v4/info", get(info))
         .route("/v4/stats", get(stats))
         .route("/v4/loadtracks", get(load_tracks))
@@ -191,7 +195,9 @@ async fn main() {
 
 // ------------------------------------------------------------------ simple endpoints
 async fn info() -> Json<Value> {
-    Json(json!({"version":{"semver":"4.0.0","major":4,"minor":0,"patch":0},
+    let mut parts = API_VERSION.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    let (major, minor, patch_n) = (parts.next().unwrap_or(4), parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    Json(json!({"version":{"semver":API_VERSION,"major":major,"minor":minor,"patch":patch_n},
         "buildTime":0,"git":{"branch":"main","commit":"dev","commitTime":0},"jvm":"n/a","lavaplayer":"n/a",
         "sourceManagers":plugins::source_managers(),"filters":["volume","equalizer","karaoke","timescale","tremolo","vibrato","distortion","rotation","channelMix","lowPass","preamp","parametricEq","stereo","echo","reverb","compressor","limiter","preset"],"plugins":plugins::describe(),
         "features":{"crossfade":true,"gapless":true}}))
@@ -319,6 +325,8 @@ fn spawn_forwarder(sess: Arc<Session>, gid: String, mut vrx: UnboundedReceiver<V
                     if let Some(t) = track {
                         let reason = if error.is_some() { "loadFailed" } else { "finished" };
                         if let Some(e) = &error {
+                            // without this line nothing in the server log explains why a track failed
+                            tracing::warn!("guild {gid}: track failed: \"{}\": {e}", t["info"]["title"].as_str().unwrap_or("?"));
                             emit(&sess, json!({"op":"event","type":"TrackExceptionEvent","guildId":gid,"track":t,
                                 "exception":{"message":e,"severity":"common","cause":e}}));
                         }
