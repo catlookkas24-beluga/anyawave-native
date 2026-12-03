@@ -1,4 +1,4 @@
-AnyaWave Update summary 03/12/26
+# AnyaWave Update summary 03/12/26
 1. 	Fixed Voice 4006 "Session is no longer valid" (aw-voice/src/connection.rs)
 	•	The old code stripped the port from the voice endpoint, so the socket went to port 443 and was closed on every identify.
 	•	The port is now kept (e.g. :2096), and an empty endpoint is checked before connecting.
