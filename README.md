@@ -1,25 +1,22 @@
-# AnyaWave Update summary 2/12/26
-Easy install, auto password, 429 lockout, official + unofficial sources
+AnyaWave Update summary 03/12/26
 
-Install
-- install.sh: installs deps, builds aw-server, sets up the config
-  (Linux / macOS / WSL2; --service adds a systemd unit)
-- start.sh: reads application.yml, exports AW_* variables, starts aw-server
-  (real environment variables override the file)
-- application.yml: Lavalink-style config for everything below
-- Dockerfile.pack + docker-compose.yml: Docker install that uses application.yml
-- INSTALL.md: setup guide
+	1. 	Fixed Voice 4006 "Session is no longer valid" (aw-voice/src/connection.rs)
+	•	The old code stripped the port from the voice endpoint, so the socket went to port 443 and was closed on every identify.
+	•	The port is now kept (e.g. :2096), and an empty endpoint is checked before connecting.
+	2. 	SoundCloud skips DRM-protected tracks (aw-engine/src/sources/soundcloud.rs)
+	•	Added has_stream() and search_streamable() to filter out tracks with no MP3 stream.
+	•	Tracks that only offer cbc-/ctr-encrypted-hls are no longer picked (DRM is not supported).
+	•	A directly-linked track that is DRM-only now returns a clear error: "only has DRM-encrypted streams".
+	3. 	Metadata-only track matcher (plugins/resolve.rs)
+	•	Searches 20 playable results and picks the highest-scoring one.
+	•	If none are playable, it returns "no playable SoundCloud match".
+	4. 	scsearch: (plugins/soundcloud.rs)
+	•	Hides unplayable results and caps the list at 15 entries.
 
-Password
-- No AW_PASSWORD_HASH set -> the server makes a random 32-character password,
-  prints it once ("DO NOT SHARE"), and accepts it
-- It lives only in memory; copy the printed hash into AW_PASSWORD_HASH to keep it
-- start.sh does the same and saves the hash into application.yml
-- Invalid hash still refuses to start (message now says how to fix it)
+Status: builds successfully. Live testing on Render is still pending. Suggested checks:
 
-Wrong-password lock (authguard.rs)
-- 5 wrong passwords in 10 min -> HTTP 429 + Retry-After for 5 min,
-  doubling on repeats, max 1 h (AW_AUTH_MAX_FAILS, AW_AUTH_LOCK_SECS)
-- Counts every 401; success never resets the counter
-- /debug/probe and /debug/sc now answer 401 on a wrong key so they are counted
-- Client address = last X-Forwarded-For entry, else peer address
+	•	Have the bot join voice channels repeatedly and confirm 4006 no longer appears.
+	•	Play Spotify/Apple Music/YouTube tracks that previously failed with "no MP3 stream" and see whether a playable upload is matched.
+	•	Try a DRM-only SoundCloud link directly and confirm the new error message.
+
+Known limit: songs whose only SoundCloud version is DRM-protected will still not play.
