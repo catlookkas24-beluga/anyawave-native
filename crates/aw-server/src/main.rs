@@ -220,13 +220,14 @@ async fn main() {
 }
 
 // ------------------------------------------------------------------ simple endpoints
-async fn info() -> Json<Value> {
+async fn info(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
     let mut parts = API_VERSION.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
     let (major, minor, patch_n) = (parts.next().unwrap_or(4), parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-    Json(json!({"version":{"semver":API_VERSION,"major":major,"minor":minor,"patch":patch_n},
+    (StatusCode::OK, Json(json!({"version":{"semver":API_VERSION,"major":major,"minor":minor,"patch":patch_n},
         "buildTime":0,"git":{"branch":"main","commit":"dev","commitTime":0},"jvm":"n/a","lavaplayer":"n/a",
         "sourceManagers":plugins::source_managers(),"filters":["volume","equalizer","karaoke","timescale","tremolo","vibrato","distortion","rotation","channelMix","lowPass","preamp","parametricEq","stereo","echo","reverb","compressor","limiter","preset"],"plugins":plugins::describe(),
-        "features":{"crossfade":true,"gapless":true}}))
+        "features":{"crossfade":true,"gapless":true}})))
 }
 
 fn stats_json(app: &App) -> Value {
@@ -250,7 +251,10 @@ fn stats_json(app: &App) -> Value {
         "frameStats":{"sent":sent,"nulled":nulled,"deficit":deficit},
         "hifi":{"active":app.hifi_max.saturating_sub(app.hifi_slots.available_permits()),"max":app.hifi_max}})   // deficit = underruns = stutter KPI
 }
-async fn stats(State(app): State<Arc<App>>) -> Json<Value> { Json(stats_json(&app)) }
+async fn stats(State(app): State<Arc<App>>, h: HeaderMap) -> (StatusCode, Json<Value>) {
+    if !authed(&app, &h) { return unauthorized(); }
+    (StatusCode::OK, Json(stats_json(&app)))
+}
 
 fn make_info(url: &str) -> Value {
     let title = url.split('?').next().and_then(|u| u.rsplit('/').next()).filter(|s| !s.is_empty()).unwrap_or("Unknown title");
