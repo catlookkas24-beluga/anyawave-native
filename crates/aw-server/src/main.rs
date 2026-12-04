@@ -56,6 +56,7 @@ struct App {
     auth: auth::Auth,
     hifi_max: usize,                            // AW_HIFI_MAX (default 2): concurrent /hifi/stream encodes
     hifi_slots: Arc<tokio::sync::Semaphore>,
+    max_players: usize,                         // AW_MAX_PLAYERS (0 = no limit)
     shards: Shards,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     started: Instant,
@@ -146,6 +147,14 @@ async fn main() {
             _ => { bootlog::warn("Hi-fi stream limit (AW_HIFI_MAX)", &format!("invalid value '{v}', using default: 2 at once")); 2 }
         },
     };
+    let max_players: usize = match std::env::var("AW_MAX_PLAYERS") {
+        Err(_) => { bootlog::ok("Player limit (AW_MAX_PLAYERS)", "not set, no limit"); 0 }
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(0) => { bootlog::ok("Player limit (AW_MAX_PLAYERS)", "0 = no limit"); 0 }
+            Ok(n) => { bootlog::ok("Player limit (AW_MAX_PLAYERS)", &format!("{n} players at most")); n }
+            Err(_) => { bootlog::warn("Player limit (AW_MAX_PLAYERS)", &format!("invalid value '{v}', using no limit")); 0 }
+        },
+    };
     let port = std::env::var("PORT").unwrap_or("2333".into());
     let addr = format!("0.0.0.0:{port}");
     bootlog::ok("Wrong-password lock", &authguard::describe());
@@ -163,10 +172,13 @@ async fn main() {
         auth,
         hifi_max,
         hifi_slots: Arc::new(tokio::sync::Semaphore::new(hifi_max)),
+        max_players,
         shards, sessions: Mutex::new(HashMap::new()), started: Instant::now(), counter: AtomicUsize::new(0),
     });
+    let app_for_shutdown = app.clone();
     let r = Router::new()
         .route("/version", get(|| async { format!("{API_VERSION}-anyawave") }))
+        .route("/health", get(|| async { "ok" }))   // no login, no details: for Render health checks / uptime monitors
         .route("/v4/info", get(info))
         .route("/v4/stats", get(stats))
         .route("/v4/loadtracks", get(load_tracks))
@@ -188,6 +200,20 @@ async fn main() {
         Err(e) => bootlog::fatal("Network port", &format!("cannot listen on {addr}: {e}"), "make sure PORT is a free, valid port number."),
     };
     bootlog::ready(&addr);
+    // Render stops the old instance with SIGTERM on every deploy: close voice connections and stop the audio
+    // threads first, otherwise Discord keeps the bot "in the channel" for a while.
+    {
+        let app = app_for_shutdown;
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            tracing::info!("shutdown signal received: closing voice connections");
+            shutdown_all(&app);
+            stop.store(true, Relaxed);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::process::exit(0);
+        });
+    }
     if let Err(e) = axum::serve(l, r.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
         bootlog::fatal("HTTP server", &format!("stopped with an error: {e}"), "check the log lines above this one.");
     }
@@ -217,8 +243,9 @@ fn stats_json(app: &App) -> Value {
         }
     }
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let rss = rss_bytes();
     json!({"players":players,"playingPlayers":playing,"uptime":app.started.elapsed().as_millis() as u64,
-        "memory":{"free":0,"used":0,"allocated":0,"reservable":0},
+        "memory":{"free":0,"used":rss,"allocated":rss,"reservable":0},
         "cpu":{"cores":cores,"systemLoad":0.0,"lavalinkLoad":0.0},
         "frameStats":{"sent":sent,"nulled":nulled,"deficit":deficit},
         "hifi":{"active":app.hifi_max.saturating_sub(app.hifi_slots.available_permits()),"max":app.hifi_max}})   // deficit = underruns = stutter KPI
@@ -402,6 +429,14 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
     let Ok(gid_n) = gid.parse::<u64>() else { return (StatusCode::BAD_REQUEST, Json(json!({"error":"bad guildId"}))) };
     let no_replace = q.get("noReplace").map(|v| v == "true").unwrap_or(false);
 
+    // optional cap (AW_MAX_PLAYERS): a full node refuses NEW players, existing ones keep working
+    if app.max_players > 0 {
+        let exists = sess.players.lock().unwrap().contains_key(&gid);
+        if !exists && count_players(&app) >= app.max_players {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": format!("node is full (AW_MAX_PLAYERS={})", app.max_players)})));
+        }
+    }
+
     let mut ps = sess.players.lock().unwrap();
     let p = ps.entry(gid.clone()).or_insert_with(|| new_player(&sess, gid_n));
 
@@ -516,6 +551,52 @@ async fn ws_loop(app: Arc<App>, uid: u64, mut s: WebSocket) {
         if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
         *p.slot.inner.lock().unwrap() = None;
         if let Some(v) = p.voice.take() { v.close(); }
+    }
+}
+
+// ------------------------------------------------------------------ shutdown, player limit, memory
+fn count_players(app: &App) -> usize {
+    let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap().values().cloned().collect();
+    sessions.iter().map(|s| s.players.lock().unwrap().len()).sum()
+}
+
+/// resident memory of this process in bytes (Linux only, 0 elsewhere)
+fn rss_bytes() -> u64 {
+    let Ok(s) = std::fs::read_to_string("/proc/self/status") else { return 0 };
+    for l in s.lines() {
+        if let Some(rest) = l.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+            return kb * 1024;
+        }
+    }
+    0
+}
+
+/// resolves on Ctrl-C or (Linux/macOS) SIGTERM
+async fn shutdown_signal() {
+    let ctrl_c = async { let _ = tokio::signal::ctrl_c().await; };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => { s.recv().await; }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+/// stop every track and close every voice connection of every session
+fn shutdown_all(app: &App) {
+    let sessions: Vec<Arc<Session>> = app.sessions.lock().unwrap().values().cloned().collect();
+    for s in sessions {
+        let players: Vec<Player> = s.players.lock().unwrap().drain().map(|(_, p)| p).collect();
+        for mut p in players {
+            if let Some(c) = p.ctl.take() { c.stop.store(true, Relaxed); }
+            *p.slot.inner.lock().unwrap() = None;
+            if let Some(v) = p.voice.take() { v.close(); }
+        }
     }
 }
 
