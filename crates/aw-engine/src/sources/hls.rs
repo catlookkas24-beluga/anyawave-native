@@ -3,6 +3,7 @@
 //! (see `fmp4.rs`) so symphonia can read them. Encrypted playlists (`#EXT-X-KEY`) are refused.
 use super::fmp4;
 use std::io::{self, Read};
+use std::time::Duration;
 
 /// one segment must stay small (a few seconds of audio); this only stops a broken server from filling memory
 const MAX_SEGMENT: u64 = 16 * 1024 * 1024;
@@ -33,8 +34,24 @@ fn uri_attr(line: &str) -> Option<String> {
 /// the segment/URL without its query string, for error messages (query strings can hold tokens)
 fn short(u: &str) -> &str { u.split('?').next().unwrap_or(u) }
 
+/// GET with ONE retry for network errors, HTTP 429 and 5xx (a single hiccup must not end the track)
+fn call_with_retry(agent: &ureq::Agent, url: &str) -> Result<ureq::Response, ureq::Error> {
+    match agent.get(url).call() {
+        Ok(r) => Ok(r),
+        Err(first) => {
+            let retry = match &first {
+                ureq::Error::Status(c, _) => *c == 429 || *c >= 500,
+                ureq::Error::Transport(_) => true,
+            };
+            if !retry { return Err(first); }
+            std::thread::sleep(Duration::from_millis(250));
+            agent.get(url).call()
+        }
+    }
+}
+
 fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
-    let r = agent.get(url).call().map_err(|e| match e {
+    let r = call_with_retry(agent, url).map_err(|e| match e {
         ureq::Error::Status(c, _) => format!("hls: HTTP {c} from {}", short(url)),
         ureq::Error::Transport(t) => format!("hls: {} ({})", t.kind(), short(url)),
     })?;
@@ -46,7 +63,7 @@ fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
 impl HlsReader {
     pub fn open(agent: ureq::Agent, playlist_url: &str) -> Result<Self, String> {
         let mut url = playlist_url.to_string();
-        let mut text = agent.get(&url).call().map_err(|e| format!("hls playlist: {e}"))?.into_string().map_err(|e| e.to_string())?;
+        let mut text = call_with_retry(&agent, &url).map_err(|_| format!("hls: playlist request failed ({})", short(&url)))?.into_string().map_err(|e| e.to_string())?;
         // master playlist -> follow the first variant
         if text.contains("#EXT-X-STREAM-INF") {
             let lines: Vec<&str> = text.lines().collect();
@@ -56,7 +73,7 @@ impl HlsReader {
             }
             let v = variant.ok_or("hls: empty master playlist")?;
             url = join(&url, &v);
-            text = agent.get(&url).call().map_err(|e| format!("hls variant: {e}"))?.into_string().map_err(|e| e.to_string())?;
+            text = call_with_retry(&agent, &url).map_err(|_| format!("hls: variant playlist request failed ({})", short(&url)))?.into_string().map_err(|e| e.to_string())?;
         }
         // encrypted segments (AES-128, SAMPLE-AES, DRM) are not played
         for l in text.lines() {
@@ -88,7 +105,7 @@ impl Read for HlsReader {
                     let adts = fmp4::segment_to_adts(&bytes, asc).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     self.cur = Some(Box::new(io::Cursor::new(adts)));
                 } else {
-                    let r = self.agent.get(&url).call().map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                    let r = call_with_retry(&self.agent, &url).map_err(|_| io::Error::new(io::ErrorKind::Other, format!("hls: segment request failed ({})", short(&url))))?;
                     self.cur = Some(Box::new(r.into_reader()));
                 }
             }
