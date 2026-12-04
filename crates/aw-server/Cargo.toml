@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 aw-engine = { path = "../aw-engine" }
 aw-voice = { path = "../aw-voice" }
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }   # "signal": clean shutdown on SIGTERM / Ctrl-C
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
