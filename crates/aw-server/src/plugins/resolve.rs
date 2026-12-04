@@ -1,12 +1,49 @@
-//! Finds the SoundCloud track that best matches (title, artist, length) of a metadata-only track.
-//! Runs on the producer thread right before playback (blocking), so the result never expires.
+//! Finds a playable audio source for a metadata-only track (title, artist, length), at the moment it is played.
+//! Order: SoundCloud (several search phrasings) -> Audius (free, full tracks; can be turned off).
+//! Runs on the producer thread (blocking), so results never expire. Misses are remembered for a few minutes so a
+//! retry storm (the same unavailable song asked again and again) does not hammer SoundCloud and Audius.
+use super::util;
 use aw_engine::sources::soundcloud::{self as sc, ScTrack};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 pub const PREFIX: &str = "aw-resolve:";
 static CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static MISSES: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
+
+/// how long a "no match" answer is remembered
+const MISS_TTL: Duration = Duration::from_secs(300);
+/// stop trying new searches after this long (the player is waiting for audio)
+const BUDGET: Duration = Duration::from_secs(8);
+/// minimum score: SoundCloud keeps the old threshold, Audius (more remixes / bootlegs) is stricter
+const MIN_SC: i32 = 25;
+const MIN_AUDIUS: i32 = 55;
+
+const AUDIUS_API: &str = "https://api.audius.co/v1";
+const AUDIUS_APP: &str = "AnyaWave";
+
+/// AW_AUDIO_FALLBACK=off | none | 0 | false turns the Audius fallback off (default: on)
+fn fallback_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("AW_AUDIO_FALLBACK") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "0" | "false" | "no"),
+        Err(_) => true,
+    })
+}
+
+/// one line for the start-up log
+pub fn describe() -> String {
+    if fallback_enabled() {
+        "SoundCloud first, then Audius (AW_AUDIO_FALLBACK=off to disable)".to_string()
+    } else {
+        "SoundCloud only (Audius fallback is off)".to_string()
+    }
+}
 
 /// hidden play URL stored inside the track
 pub fn play_url(src: &str, title: &str, author: &str, len_ms: u64) -> String {
@@ -20,27 +57,48 @@ pub fn resolve_play_url(u: &str) -> Option<Result<String, String>> {
     if let Ok(g) = CACHE.lock() {
         if let Some(hit) = g.as_ref().and_then(|m| m.get(rest)) { return Some(Ok(hit.clone())); }
     }
-    let r = decode_and_find(rest);
-    if let Ok(url) = &r {
-        if let Ok(mut g) = CACHE.lock() {
-            let m = g.get_or_insert_with(HashMap::new);
-            if m.len() >= 500 { m.clear(); }
-            m.insert(rest.to_string(), url.clone());
+    if let Ok(g) = MISSES.lock() {
+        if let Some((t, msg)) = g.as_ref().and_then(|m| m.get(rest)) {
+            if t.elapsed() < MISS_TTL { return Some(Err(msg.clone())); }
         }
     }
-    Some(r)
+    let r = decode_and_find(rest);
+    match &r {
+        Ok(url) => {
+            if let Ok(mut g) = CACHE.lock() {
+                let m = g.get_or_insert_with(HashMap::new);
+                if m.len() >= 500 { m.clear(); }
+                m.insert(rest.to_string(), url.clone());
+            }
+        }
+        Err((msg, cacheable)) => {
+            if *cacheable {
+                if let Ok(mut g) = MISSES.lock() {
+                    let m = g.get_or_insert_with(HashMap::new);
+                    if m.len() >= 500 { m.retain(|_, (t, _)| t.elapsed() < MISS_TTL); }
+                    if m.len() >= 500 { m.clear(); }
+                    m.insert(rest.to_string(), (Instant::now(), msg.clone()));
+                }
+            }
+        }
+    }
+    Some(r.map_err(|(m, _)| m))
 }
 
-fn decode_and_find(token: &str) -> Result<String, String> {
-    let bytes = B64.decode(token).map_err(|e| format!("bad resolve token: {e}"))?;
-    let j: Value = serde_json::from_slice(&bytes).map_err(|e| format!("bad resolve token: {e}"))?;
+/// Err((message, cacheable)): cacheable = the searches ran fine and simply found nothing (not a network problem)
+fn decode_and_find(token: &str) -> Result<String, (String, bool)> {
+    let bytes = B64.decode(token).map_err(|e| (format!("bad resolve token: {e}"), false))?;
+    let j: Value = serde_json::from_slice(&bytes).map_err(|e| (format!("bad resolve token: {e}"), false))?;
     let title = j["t"].as_str().unwrap_or("");
-    if title.is_empty() { return Err("resolve: track has no title".into()); }
-    find_soundcloud(j["s"].as_str().unwrap_or(""), title, j["a"].as_str().unwrap_or(""), j["d"].as_u64().unwrap_or(0))
+    if title.is_empty() { return Err(("resolve: track has no title".to_string(), false)); }
+    find_audio(j["s"].as_str().unwrap_or(""), title, j["a"].as_str().unwrap_or(""), j["d"].as_u64().unwrap_or(0))
 }
 
+// ------------------------------------------------------------------ title cleaning
 const NOISE: [&str; 13] = ["official", "video", "audio", "lyric", "visualizer", "mv", "m/v", "hd", "hq", "4k", "explicit", "clip", "music"];
 const BAD: [&str; 12] = ["remix", "cover", "karaoke", "instrumental", "sped up", "slowed", "nightcore", "8d", "reverb", "bass boosted", "mashup", "live"];
+/// endings that are not part of a song name ("Song - Artist Official Music Video")
+const TAILS: [&str; 7] = ["official music video", "official lyric video", "official video", "official audio", "official visualizer", "lyric video", "lyrics"];
 
 /// drops "(Official Video)", "[Lyrics]", ... but keeps "(feat. X)", "(Remix)"
 fn strip_noise(s: &str) -> String {
@@ -63,6 +121,53 @@ fn strip_noise(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// cuts " | Channel name" tails and endings like "Official Music Video" that are written without brackets
+fn cut_tail_noise(s: &str) -> String {
+    let mut t = s.trim().to_string();
+    for sep in [" | ", " \u{ff5c} ", " // "] {
+        if let Some((a, _)) = t.split_once(sep) { t = a.trim().to_string(); }
+    }
+    loop {
+        let low = t.to_ascii_lowercase();
+        let mut cut: Option<usize> = None;
+        for n in TAILS {
+            if low.ends_with(n) && t.len() > n.len() {
+                let k = t.len() - n.len();
+                if t.is_char_boundary(k) && low.as_bytes()[k - 1] == b' ' { cut = Some(k); break; }
+            }
+        }
+        match cut {
+            Some(k) => {
+                t.truncate(k);
+                t = t.trim().trim_end_matches(|c: char| c == '-' || c == '\u{2013}' || c == '\u{2014}').trim().to_string();
+            }
+            None => break,
+        }
+    }
+    t
+}
+
+/// "Song (feat. X)" / "Song ft. X" -> "Song"
+fn core_song(s: &str) -> String {
+    let low = s.to_ascii_lowercase();
+    let mut cut = s.len();
+    for m in [" feat.", " feat ", " ft.", " ft ", " featuring ", "(feat", "(ft.", "(ft ", "[feat", "[ft.", "[ft "] {
+        if let Some(i) = low.find(m) { cut = cut.min(i); }
+    }
+    let c = s[..cut].trim().trim_end_matches(|c: char| c == '-' || c == '\u{2013}' || c == '\u{2014}' || c == '(' || c == '[').trim().to_string();
+    if c.is_empty() { s.trim().to_string() } else { c }
+}
+
+/// "Artist A, Artist B" / "A feat. B" -> "Artist A"
+fn first_artist(a: &str) -> String {
+    let low = a.to_ascii_lowercase();
+    let mut cut = a.len();
+    for m in [",", "&", ";", " feat", " ft.", " ft ", " x "] {
+        if let Some(i) = low.find(m) { cut = cut.min(i); }
+    }
+    a[..cut].trim().to_string()
+}
+
 fn clean_artist(a: &str) -> String {
     let mut s = a.trim().to_string();
     for suf in [" - Topic", "VEVO", "Official", " Official"] {
@@ -76,7 +181,55 @@ fn norm(s: &str) -> String {
         .split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn score(c: &ScTrack, song: &str, artist: &str, full: &str, len_ms: u64) -> i32 {
+/// whole-word / whole-phrase test on normalised text ("alive" does not contain "live")
+fn has_word(hay_norm: &str, w: &str) -> bool {
+    format!(" {hay_norm} ").contains(&format!(" {w} "))
+}
+
+/// (artist, song) guesses, best first. YouTube titles are "Artist - Song" or "Song - Artist": both are tried.
+fn parse_pairs(src: &str, title: &str, author: &str) -> Vec<(String, String)> {
+    let t = cut_tail_noise(&strip_noise(title));
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    match (src == "youtube", t.split_once(" - ")) {
+        (true, Some((l, r))) => {
+            pairs.push((first_artist(l.trim()), core_song(r.trim())));
+            pairs.push((first_artist(r.trim()), core_song(l.trim())));
+        }
+        _ => pairs.push((first_artist(&clean_artist(author)), core_song(&t))),
+    }
+    pairs.retain(|(_, s)| !norm(s).is_empty());
+    pairs
+}
+
+/// search phrasings, most specific first, without repeats (word order does not matter for the repeat check)
+fn queries(pairs: &[(String, String)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut push = |q: String| {
+        let mut w: Vec<String> = norm(&q).split(' ').map(|x| x.to_string()).collect();
+        w.sort();
+        let k = w.join(" ");
+        if !k.is_empty() && !keys.contains(&k) { keys.push(k); out.push(q); }
+    };
+    for (a, s) in pairs { if !a.is_empty() { push(format!("{a} {s}")); } }
+    for (_, s) in pairs { push(s.clone()); }
+    out
+}
+
+// ------------------------------------------------------------------ scoring
+struct Cand {
+    title: String,
+    author: String,
+    duration_ms: u64,
+    preview_only: bool,
+    url: String,
+}
+
+fn from_sc(t: &ScTrack) -> Cand {
+    Cand { title: t.title.clone(), author: t.author.clone(), duration_ms: t.duration_ms, preview_only: t.preview_only, url: t.permalink.clone() }
+}
+
+fn score(c: &Cand, song: &str, artist: &str, full: &str, len_ms: u64) -> i32 {
     let ct = norm(&c.title);
     let ca = norm(&c.author);
     let song_n = norm(song);
@@ -98,30 +251,129 @@ fn score(c: &ScTrack, song: &str, artist: &str, full: &str, len_ms: u64) -> i32 
     }
     if c.preview_only { s -= 60; }
     for w in BAD {
-        if ct.contains(w) && !full.contains(w) { s -= 35; }
+        if has_word(&ct, w) && !has_word(full, w) { s -= 35; }
     }
     s
 }
 
-fn find_soundcloud(src: &str, title: &str, author: &str, len_ms: u64) -> Result<String, String> {
-    let t_clean = strip_noise(title);
-    let a_clean = clean_artist(author);
-    // YouTube titles are often "Artist - Song"; for other sources the title is just the song
-    let (artist, song) = match (src == "youtube", t_clean.split_once(" - ")) {
-        (true, Some((a, s))) => (a.trim().to_string(), s.trim().to_string()),
-        _ => (a_clean, t_clean.clone()),
-    };
-    let full = norm(&format!("{title} {author}"));
-    let q = if artist.is_empty() { song.clone() } else { format!("{artist} {song}") };
+fn best<'a>(cands: &'a [Cand], pairs: &[(String, String)], full: &str, len_ms: u64, min: i32) -> Option<&'a Cand> {
+    cands.iter()
+        .map(|c| (pairs.iter().map(|(a, s)| score(c, s, a, full, len_ms)).max().unwrap_or(i32::MIN), c))
+        .filter(|(s, _)| *s >= min)
+        .max_by_key(|(s, _)| *s)
+        .map(|(_, c)| c)
+}
 
-    // FIX: only consider candidates that actually have a playable (non-DRM) stream, and look at more
-    // results because some are filtered out. Before, the best-scoring track could be an encrypted-only
-    // upload -> "soundcloud: no MP3 stream" at playback time.
-    let mut cands = sc::search_streamable(&q, 20)?;
-    if cands.is_empty() && !artist.is_empty() { cands = sc::search_streamable(&song, 20)?; }
-    let best = cands.iter().map(|c| (score(c, &song, &artist, &full, len_ms), c)).max_by_key(|(s, _)| *s);
-    match best {
-        Some((s, c)) if s >= 25 => Ok(c.permalink.clone()),
-        _ => Err(format!("no playable SoundCloud match found for \"{q}\"")),
+// ------------------------------------------------------------------ Audius
+/// Audius full-length tracks. Skips anything gated, hidden or deleted. Never panics, errors are text.
+fn audius_search(q: &str) -> Result<Vec<Cand>, String> {
+    let a = sc::agent();
+    let url = format!("{AUDIUS_API}/tracks/search?query={}&limit=15&app_name={AUDIUS_APP}", sc::enc(q));
+    let v = util::get_json(&a, &url)?;
+    let mut out = Vec::new();
+    for t in v["data"].as_array().into_iter().flatten() {
+        let Some(id) = t["id"].as_str() else { continue };
+        if t["is_streamable"] == false || t["is_stream_gated"] == true || t["access"]["stream"] == false { continue; }
+        if t["is_delete"] == true || t["is_unlisted"] == true { continue; }
+        out.push(Cand {
+            title: t["title"].as_str().unwrap_or("").to_string(),
+            author: t["user"]["name"].as_str().unwrap_or("").to_string(),
+            duration_ms: t["duration"].as_u64().unwrap_or(0) * 1000,
+            preview_only: false,
+            url: format!("{AUDIUS_API}/tracks/{id}/stream?app_name={AUDIUS_APP}"),
+        });
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ the search itself
+fn find_audio(src: &str, title: &str, author: &str, len_ms: u64) -> Result<String, (String, bool)> {
+    let pairs = parse_pairs(src, title, author);
+    if pairs.is_empty() { return Err(("resolve: nothing to search for".to_string(), false)); }
+    let full = norm(&format!("{title} {author}"));
+    let qs = queries(&pairs);
+    let t0 = Instant::now();
+    let mut transient = false;
+
+    // 1) SoundCloud: stop at the first phrasing that gives an acceptable match
+    for q in &qs {
+        if t0.elapsed() > BUDGET { transient = true; break; }
+        match sc::search_streamable(q, 20) {
+            Ok(v) => {
+                let cands: Vec<Cand> = v.iter().map(from_sc).collect();
+                if let Some(c) = best(&cands, &pairs, &full, len_ms, MIN_SC) { return Ok(c.url.clone()); }
+            }
+            Err(e) => { tracing::debug!("resolve: soundcloud search failed: {e}"); transient = true; }
+        }
+    }
+
+    // 2) Audius: only the two most specific phrasings, stricter threshold
+    let mut tried_audius = false;
+    if fallback_enabled() {
+        tried_audius = true;
+        for q in qs.iter().take(2) {
+            if t0.elapsed() > BUDGET { transient = true; break; }
+            match audius_search(q) {
+                Ok(cands) => {
+                    if let Some(c) = best(&cands, &pairs, &full, len_ms, MIN_AUDIUS) {
+                        tracing::info!("resolve: no SoundCloud match for \"{}\", using Audius \"{}\"", qs[0], c.title);
+                        return Ok(c.url.clone());
+                    }
+                }
+                Err(e) => { tracing::debug!("resolve: audius search failed: {e}"); transient = true; }
+            }
+        }
+    }
+
+    let shown = qs.first().cloned().unwrap_or_default();
+    let also = if tried_audius { " (also tried Audius)" } else { "" };
+    Err((format!("no playable SoundCloud match found for \"{shown}\"{also}"), !transient))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn youtube_title_is_cleaned_and_both_orders_are_tried() {
+        let p = parse_pairs("youtube", "Artist - Song (Official Video) | Some Channel", "Artist VEVO");
+        assert_eq!(p[0], ("Artist".to_string(), "Song".to_string()));
+        assert_eq!(p[1], ("Song".to_string(), "Artist".to_string()));
+    }
+
+    #[test]
+    fn feat_and_extra_artists_are_dropped_for_the_search() {
+        let p = parse_pairs("spotify", "Song (feat. Guest)", "Main Artist, Guest");
+        assert_eq!(p[0], ("Main Artist".to_string(), "Song".to_string()));
+    }
+
+    #[test]
+    fn tail_noise_without_brackets_is_cut() {
+        assert_eq!(cut_tail_noise("Song - Artist Official Music Video"), "Song - Artist");
+        assert_eq!(cut_tail_noise("Video"), "Video");
+    }
+
+    #[test]
+    fn queries_have_no_repeats() {
+        let p = parse_pairs("youtube", "Artist - Song", "x");
+        let q = queries(&p);
+        assert_eq!(q.len(), 3, "{q:?}");
+    }
+
+    #[test]
+    fn live_penalty_only_for_the_whole_word() {
+        assert!(!has_word("alive again", "live"));
+        assert!(has_word("song live at x", "live"));
+        assert!(has_word("a sped up mix", "sped up"));
+    }
+
+    #[test]
+    fn exact_title_and_artist_beats_a_remix() {
+        let good = Cand { title: "Song".into(), author: "Artist".into(), duration_ms: 200_000, preview_only: false, url: "good".into() };
+        let remix = Cand { title: "Song (Some Remix)".into(), author: "Artist".into(), duration_ms: 200_000, preview_only: false, url: "remix".into() };
+        let pairs = vec![("Artist".to_string(), "Song".to_string())];
+        let cands = vec![remix, good];
+        let b = best(&cands, &pairs, &norm("Song Artist"), 200_000, MIN_SC).unwrap();
+        assert_eq!(b.url, "good");
     }
 }

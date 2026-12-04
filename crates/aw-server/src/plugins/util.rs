@@ -1,5 +1,6 @@
 //! Helpers shared by the plugins: HTTP, URL parsing, scraping.
 use serde_json::{json, Value};
+use std::time::Duration;
 
 pub struct Meta {
     pub identifier: String,
@@ -24,12 +25,32 @@ pub fn meta_track(src: &'static str, m: &Meta) -> Value {
     crate::make_track(info, json!({}))
 }
 
+/// URL without query string / fragment: safe to put in an error message (queries can carry keys and tokens)
+pub fn short_url(u: &str) -> &str {
+    u.split(|c| c == '?' || c == '#').next().unwrap_or(u)
+}
+
+/// GET as text. Tries up to 3 times on network errors, HTTP 429 and 5xx (short pauses); other HTTP errors fail at once.
+/// Error messages never contain the query string.
 pub fn get(a: &ureq::Agent, url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
-    let mut req = a.get(url);
-    for (k, v) in headers {
-        req = req.set(k, v);
+    for attempt in 0..3u64 {
+        let mut req = a.get(url);
+        for (k, v) in headers {
+            req = req.set(k, v);
+        }
+        let err = match req.call() {
+            Ok(r) => return r.into_string().map_err(|e| e.to_string()),
+            Err(ureq::Error::Status(c, _)) => {
+                let m = format!("GET {}: HTTP {c}", short_url(url));
+                if !(c == 429 || c >= 500) { return Err(m); }
+                m
+            }
+            Err(ureq::Error::Transport(t)) => format!("GET {}: {}", short_url(url), t.kind()),
+        };
+        if attempt == 2 { return Err(err); }
+        std::thread::sleep(Duration::from_millis(300 * (attempt + 1)));
     }
-    req.call().map_err(|e| format!("GET {url}: {e}"))?.into_string().map_err(|e| e.to_string())
+    Err(format!("GET {}: no attempt was made", short_url(url)))
 }
 
 pub fn get_json(a: &ureq::Agent, url: &str) -> Result<Value, String> {
@@ -106,4 +127,15 @@ pub fn text_of(v: &Value) -> String {
         return r.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("");
     }
     v.as_str().unwrap_or("").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_url_drops_the_query() {
+        assert_eq!(short_url("https://x.example/a/b?key=SECRET&q=1#frag"), "https://x.example/a/b");
+        assert_eq!(short_url("https://x.example/a"), "https://x.example/a");
+    }
 }
