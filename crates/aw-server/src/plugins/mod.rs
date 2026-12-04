@@ -16,13 +16,15 @@
 //! Settings: AW_PLUGINS=youtube,spotify,applemusic (default: all three; soundcloud is always on).
 //!           AW_PLUGIN_CACHE_SECONDS=300 (how long a successful load is reused; 0 = off)
 //!           AW_AUDIO_FALLBACK=off (turn the Audius fallback off)
+//!           AW_PLUGIN_TIMEOUT_SECONDS=30 (a load that takes longer gives an error; 0 = no deadline)
+//!           AW_PLUGIN_MAX_PARALLEL=16 (loads running at the same time; more get "busy"; 0 = no limit)
 //! Plugin code must never panic: the release build uses panic = "abort", so a panic would stop the whole server.
 use crate::bootlog;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{atomic::{AtomicUsize, Ordering}, mpsc::RecvTimeoutError, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -96,6 +98,75 @@ fn cache_put(id: &str, v: &Value) {
     }
 }
 
+// ------------------------------------------------------------------ stability: input check, deadline, parallel cap
+fn env_u64(name: &str, default: u64) -> Result<u64, String> {
+    match std::env::var(name) {
+        Err(_) => Ok(default),
+        Ok(v) => v.trim().parse::<u64>().map_err(|_| v),
+    }
+}
+
+const TIMEOUT_DEFAULT_SECS: u64 = 30;
+const PARALLEL_DEFAULT: u64 = 16;
+
+struct Limits {
+    timeout: Duration,
+    max_parallel: usize,
+}
+
+fn limits() -> &'static Limits {
+    static L: OnceLock<Limits> = OnceLock::new();
+    L.get_or_init(|| Limits {
+        timeout: Duration::from_secs(env_u64("AW_PLUGIN_TIMEOUT_SECONDS", TIMEOUT_DEFAULT_SECS).unwrap_or(TIMEOUT_DEFAULT_SECS)),
+        max_parallel: env_u64("AW_PLUGIN_MAX_PARALLEL", PARALLEL_DEFAULT).unwrap_or(PARALLEL_DEFAULT) as usize,
+    })
+}
+
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// One running plugin load. It is given back when the worker thread ends, even if the caller stopped waiting
+/// long ago, so slow loads can never pile up without limit.
+struct Slot;
+
+impl Slot {
+    fn take(max: usize) -> Option<Slot> {
+        let before = IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        if max > 0 && before >= max {
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            None
+        } else {
+            Some(Slot)
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Some(reason) when the identifier must not reach a plugin at all
+fn bad_identifier(id: &str) -> Option<&'static str> {
+    if id.len() > 2000 { return Some("identifier is too long (2000 characters at most)"); }
+    if id.chars().any(|c| c.is_control()) { return Some("identifier contains control characters"); }
+    None
+}
+
+/// Runs `f` on its own thread and waits at most `d` for the answer (`d` = 0: run it right here, no deadline).
+/// A job that overruns keeps running in the background until its own HTTP timeouts end it.
+fn run_with_deadline<T: Send + 'static>(d: Duration, f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    if d.is_zero() { return Ok(f()); }
+    let (tx, rx) = std::sync::mpsc::channel::<T>();
+    let spawned = std::thread::Builder::new().name("aw-plugin-load".to_string()).spawn(move || { let _ = tx.send(f()); });
+    if spawned.is_err() { return Err("could not start a worker thread".to_string()); }
+    match rx.recv_timeout(d) {
+        Ok(v) => Ok(v),
+        Err(RecvTimeoutError::Timeout) => Err(format!("took longer than {} s, try again", d.as_secs())),
+        Err(RecvTimeoutError::Disconnected) => Err("worker stopped unexpectedly".to_string()),
+    }
+}
+
 /// Build the plugin list, print it, and install the audio resolver hook into the engine.
 pub fn init() {
     let want: Vec<String> = match std::env::var("AW_PLUGINS") {
@@ -124,6 +195,16 @@ pub fn init() {
         Ok(d) => bootlog::ok("Load cache (AW_PLUGIN_CACHE_SECONDS)", &format!("{} s", d.as_secs())),
         Err(v) => bootlog::warn("Load cache (AW_PLUGIN_CACHE_SECONDS)", &format!("invalid value '{v}', using default: {CACHE_DEFAULT_SECS} s")),
     }
+    match env_u64("AW_PLUGIN_TIMEOUT_SECONDS", TIMEOUT_DEFAULT_SECS) {
+        Ok(0) => bootlog::ok("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", "off"),
+        Ok(n) => bootlog::ok("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", &format!("{n} s")),
+        Err(v) => bootlog::warn("Plugin deadline (AW_PLUGIN_TIMEOUT_SECONDS)", &format!("invalid value '{v}', using default: {TIMEOUT_DEFAULT_SECS} s")),
+    }
+    match env_u64("AW_PLUGIN_MAX_PARALLEL", PARALLEL_DEFAULT) {
+        Ok(0) => bootlog::ok("Plugin parallel loads (AW_PLUGIN_MAX_PARALLEL)", "no limit"),
+        Ok(n) => bootlog::ok("Plugin parallel loads (AW_PLUGIN_MAX_PARALLEL)", &format!("{n} at once")),
+        Err(v) => bootlog::warn("Plugin parallel loads (AW_PLUGIN_MAX_PARALLEL)", &format!("invalid value '{v}', using default: {PARALLEL_DEFAULT} at once")),
+    }
     let _ = REG.set(reg);
     aw_engine::sources::set_url_resolver(resolve::resolve_play_url);
 }
@@ -132,7 +213,18 @@ pub fn init() {
 pub fn load(id: &str) -> Option<Value> {
     let p = registry().iter().find(|p| p.handles(id))?;
     if let Some(hit) = cache_get(id) { return Some(hit); }
-    let out = match p.load(id) {
+    if let Some(why) = bad_identifier(id) { return Some(crate::load_error(why.to_string())); }
+    let lim = limits();
+    let Some(slot) = Slot::take(lim.max_parallel) else {
+        return Some(crate::load_error("plugins are busy, try again in a moment".to_string()));
+    };
+    let plugin: &'static dyn Plugin = &**p;
+    let owned = id.to_string();
+    let result = match run_with_deadline(lim.timeout, move || { let _slot = slot; plugin.load(&owned) }) {
+        Ok(r) => r,
+        Err(why) => Err(format!("{}: {why}", p.name())),
+    };
+    let out = match result {
         Ok(Loaded::Track(t)) => json!({"loadType":"track","data":t}),
         Ok(Loaded::Playlist { name, tracks }) => json!({"loadType":"playlist","data":{
             "info":{"name":name,"selectedTrack":-1},"pluginInfo":{},"tracks":tracks}}),
@@ -172,5 +264,42 @@ pub fn play_url_of_track(track: &Value) -> String {
     match info {
         Some(i) => play_url(&i),
         None => track["info"]["uri"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifiers_are_checked() {
+        assert!(bad_identifier("https://open.spotify.com/track/abc").is_none());
+        assert!(bad_identifier(&"a".repeat(2001)).is_some());
+        assert!(bad_identifier("scsearch:one\ntwo").is_some());
+    }
+
+    #[test]
+    fn fast_job_returns_its_value() {
+        assert_eq!(run_with_deadline(Duration::from_secs(5), || 7).unwrap(), 7);
+    }
+
+    #[test]
+    fn slow_job_is_given_up_on() {
+        let r = run_with_deadline(Duration::from_millis(50), || { std::thread::sleep(Duration::from_millis(400)); 1 });
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn zero_deadline_runs_the_job_directly() {
+        assert_eq!(run_with_deadline(Duration::ZERO, || 3).unwrap(), 3);
+    }
+
+    #[test]
+    fn slots_are_counted_and_given_back() {
+        let a = Slot::take(2).expect("first");
+        let _b = Slot::take(2).expect("second");
+        assert!(Slot::take(2).is_none(), "third must be refused");
+        drop(a);
+        assert!(Slot::take(2).is_some(), "a freed slot can be used again");
     }
 }
