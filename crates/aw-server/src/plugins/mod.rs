@@ -10,6 +10,8 @@
 //! calls `resolve::resolve_play_url`, which finds the best audio match at that moment (so nothing expires):
 //! SoundCloud first, then Audius (see resolve.rs).
 //!
+//! Remote plugins (any language, separate process, no recompiling): see remote.rs and docs/plugin-protocol.md.
+//!
 //! Add a plugin: create `plugins/<name>.rs` with a struct that implements `Plugin`, add `mod <name>;` below and one
 //! line in `init()`. Nothing else in the server changes.
 //!
@@ -29,6 +31,7 @@ use std::{
 };
 
 mod applemusic;
+mod remote;
 mod resolve;
 mod soundcloud;
 mod spotify;
@@ -189,6 +192,19 @@ pub fn init() {
     for p in &reg {
         bootlog::ok(&format!("Plugin: {}", p.name()), p.describes());
     }
+    // remote plugins (protocol aw-plugin/1): built-in plugins come first, so a remote plugin can never take over
+    // links that a built-in plugin handles
+    let (remote_plugins, remote_warnings) = remote::load_manifests();
+    for w in &remote_warnings {
+        bootlog::warn("Remote plugin", w);
+    }
+    for m in &remote_plugins {
+        bootlog::ok(&format!("Remote plugin: {}", m.name), &remote::summary(m));
+        if !m.prefixes.is_empty() || !m.hosts.is_empty() {
+            reg.push(Box::new(remote::RemoteSource::new(m.clone())));
+        }
+    }
+    remote::start(remote_plugins);
     bootlog::ok("Audio matching", &resolve::describe());
     match cache_ttl_from_env() {
         Ok(d) if d.is_zero() => bootlog::ok("Load cache (AW_PLUGIN_CACHE_SECONDS)", "off"),
@@ -238,8 +254,21 @@ pub fn load(id: &str) -> Option<Value> {
 
 /// for /v4/info "plugins"
 pub fn describe() -> Value {
-    Value::Array(registry().iter().map(|p| json!({"name":p.name(),"version":env!("CARGO_PKG_VERSION"),"description":p.describes()})).collect())
+    let mut v: Vec<Value> = registry().iter()
+        .filter(|p| !remote::describe().iter().any(|r| r["name"] == p.name()))
+        .map(|p| json!({"name":p.name(),"version":env!("CARGO_PKG_VERSION"),"description":p.describes()}))
+        .collect();
+    v.extend(remote::describe());
+    Value::Array(v)
 }
+
+/// A player event (TrackStartEvent, TrackEndEvent, ...) for the remote plugins that asked for it. Never blocks.
+pub fn publish_event(ev: &Value) {
+    remote::publish(ev);
+}
+
+/// Forward a request of /v4/plugins/{name}/{path} to a remote plugin.
+pub use remote::proxy;
 
 /// for /v4/info "sourceManagers"
 pub fn source_managers() -> Value {
