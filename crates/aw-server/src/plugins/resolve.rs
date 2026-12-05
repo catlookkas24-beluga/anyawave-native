@@ -47,12 +47,40 @@ pub fn describe() -> String {
 
 /// hidden play URL stored inside the track
 pub fn play_url(src: &str, title: &str, author: &str, len_ms: u64) -> String {
-    let j = json!({"s": src, "t": title, "a": author, "d": len_ms});
+    play_url_with_fallback(src, title, author, len_ms, None)
+}
+
+/// Same, plus an optional last-resort URL (for example a 30 s preview). It is used ONLY when no full-length match
+/// can be found, and its result is never cached, so a later play still tries to find the full track.
+pub fn play_url_with_fallback(src: &str, title: &str, author: &str, len_ms: u64, fallback: Option<&str>) -> String {
+    let mut j = json!({"s": src, "t": title, "a": author, "d": len_ms});
+    if let Some(f) = fallback { j["f"] = json!(f); }
     format!("{PREFIX}{}", B64.encode(j.to_string()))
+}
+
+/// the last-resort URL stored in a token, if any (http / https only)
+fn fallback_of(token: &str) -> Option<String> {
+    let bytes = B64.decode(token).ok()?;
+    let j: Value = serde_json::from_slice(&bytes).ok()?;
+    j["f"].as_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")).map(|s| s.to_string())
 }
 
 /// engine hook: Some(..) when `u` is one of our tokens, None for every other URL
 pub fn resolve_play_url(u: &str) -> Option<Result<String, String>> {
+    let token = u.strip_prefix(PREFIX)?;
+    match resolve_core(u)? {
+        Ok(url) => Some(Ok(url)),
+        Err(e) => match fallback_of(token) {
+            Some(f) => {
+                tracing::info!("resolve: no full-length match found, playing the last-resort URL instead");
+                Some(Ok(f))
+            }
+            None => Some(Err(e)),
+        },
+    }
+}
+
+fn resolve_core(u: &str) -> Option<Result<String, String>> {
     let rest = u.strip_prefix(PREFIX)?;
     if let Ok(g) = CACHE.lock() {
         if let Some(hit) = g.as_ref().and_then(|m| m.get(rest)) { return Some(Ok(hit.clone())); }
@@ -375,5 +403,16 @@ mod tests {
         let cands = vec![remix, good];
         let b = best(&cands, &pairs, &norm("Song Artist"), 200_000, MIN_SC).unwrap();
         assert_eq!(b.url, "good");
+    }
+
+    #[test]
+    fn a_last_resort_url_travels_in_the_token_and_only_http_is_accepted() {
+        let with = play_url_with_fallback("deezer", "Song", "Artist", 1000, Some("https://cdn.example/p.mp3"));
+        assert_eq!(fallback_of(with.strip_prefix(PREFIX).unwrap()).as_deref(), Some("https://cdn.example/p.mp3"));
+        let without = play_url("deezer", "Song", "Artist", 1000);
+        assert_eq!(fallback_of(without.strip_prefix(PREFIX).unwrap()), None);
+        let odd = play_url_with_fallback("deezer", "Song", "Artist", 1000, Some("file:///etc/passwd"));
+        assert_eq!(fallback_of(odd.strip_prefix(PREFIX).unwrap()), None);
+        assert_eq!(fallback_of("not base64 !!"), None);
     }
 }

@@ -4,6 +4,7 @@
 //!   youtube      metadata            (video / playlist links, ytsearch:)   -> audio is matched on SoundCloud
 //!   spotify      metadata            (track / album / playlist / artist links) -> audio is matched on SoundCloud
 //!   applemusic   metadata            (song / album / playlist links, amsearch:) -> audio is matched on SoundCloud
+//!   deezer       metadata            (track / album / playlist / artist links, dzsearch:) -> audio is matched on SoundCloud
 //!
 //! Metadata-only plugins never download audio from their own service. Each track keeps the ORIGINAL title, artist,
 //! cover art and link, and carries a hidden "play" URL (`aw-resolve:...`). When the player opens the track, the engine
@@ -15,7 +16,7 @@
 //! Add a plugin: create `plugins/<name>.rs` with a struct that implements `Plugin`, add `mod <name>;` below and one
 //! line in `init()`. Nothing else in the server changes.
 //!
-//! Settings: AW_PLUGINS=youtube,spotify,applemusic (default: all three; soundcloud is always on).
+//! Settings: AW_PLUGINS=youtube,spotify,applemusic,deezer (default: all four; soundcloud is always on).
 //!           AW_PLUGIN_CACHE_SECONDS=300 (how long a successful load is reused; 0 = off)
 //!           AW_AUDIO_FALLBACK=off (turn the Audius fallback off)
 //!           AW_PLUGIN_TIMEOUT_SECONDS=30 (a load that takes longer gives an error; 0 = no deadline)
@@ -31,6 +32,7 @@ use std::{
 };
 
 mod applemusic;
+mod deezer;
 mod remote;
 mod resolve;
 mod soundcloud;
@@ -174,7 +176,7 @@ fn run_with_deadline<T: Send + 'static>(d: Duration, f: impl FnOnce() -> T + Sen
 pub fn init() {
     let want: Vec<String> = match std::env::var("AW_PLUGINS") {
         Ok(v) if !v.trim().is_empty() => v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
-        _ => vec!["youtube".into(), "spotify".into(), "applemusic".into()],
+        _ => vec!["youtube".into(), "spotify".into(), "applemusic".into(), "deezer".into()],
     };
     let mut reg: Vec<Box<dyn Plugin>> = vec![Box::new(soundcloud::SoundCloud)];
     let mut seen: Vec<String> = Vec::new();
@@ -185,6 +187,7 @@ pub fn init() {
             "youtube" => reg.push(Box::new(youtube::YouTube)),
             "spotify" => reg.push(Box::new(spotify::Spotify)),
             "applemusic" | "apple" | "apple-music" => reg.push(Box::new(applemusic::AppleMusic)),
+            "deezer" => reg.push(Box::new(deezer::Deezer)),
             "soundcloud" => {}
             other => bootlog::warn("Plugin (AW_PLUGINS)", &format!("unknown plugin '{other}' ignored")),
         }
