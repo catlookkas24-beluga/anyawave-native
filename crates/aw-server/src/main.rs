@@ -91,7 +91,10 @@ struct Player {
 }
 
 fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
-fn emit(s: &Session, v: Value) { let _ = s.events.send(v.to_string()); }
+fn emit(s: &Session, v: Value) {
+    plugins::publish_event(&v);   // remote plugins that asked for this event (never blocks)
+    let _ = s.events.send(v.to_string());
+}
 fn authed(app: &App, h: &HeaderMap) -> bool {
     let presented = h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
     app.auth.check(presented)
@@ -185,6 +188,7 @@ async fn main() {
         .route("/v4/decodetrack", get(decode_track))
         .route("/v4/filters", get(|| async { Json(filters::schema()) }))
         .route("/v4/websocket", get(ws))
+        .route("/v4/plugins/:name/*rest", axum::routing::any(plugin_proxy))   // custom REST of remote plugins (docs/plugin-protocol.md)
         .route("/v4/sessions/:sid", patch(patch_session))
         .route("/v4/sessions/:sid/players", get(list_players))
         .route("/v4/sessions/:sid/players/:gid", get(get_player).patch(update_player).delete(delete_player))
@@ -507,6 +511,27 @@ async fn update_player(State(app): State<Arc<App>>, h: HeaderMap, Path((sid, gid
         if let (Some(pos), Some(c)) = (body["position"].as_i64(), &p.ctl) { c.seek_ms.store(pos.max(0), Relaxed); }
     }
     (StatusCode::OK, Json(player_json(p)))
+}
+
+// ------------------------------------------------------------------ remote plugins (aw-plugin/1)
+/// /v4/plugins/{name}/{path}: needs the server password (like every /v4 endpoint); the request goes to the plugin
+/// with the PLUGIN's token, the server password is never passed on.
+async fn plugin_proxy(State(app): State<Arc<App>>, h: HeaderMap, method: axum::http::Method,
+                      Path((name, rest)): Path<(String, String)>, axum::extract::RawQuery(query): axum::extract::RawQuery,
+                      body: Bytes) -> Response {
+    if !authed(&app, &h) { return unauthorized().into_response(); }
+    let content_type = h.get("content-type").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    let method = method.as_str().to_string();
+    let done = tokio::task::spawn_blocking(move || plugins::proxy(&name, &method, &rest, query.as_deref(), &body, content_type.as_deref())).await;
+    match done {
+        Ok(Ok(r)) => Response::builder()
+            .status(r.status)
+            .header("Content-Type", r.content_type)
+            .body(Body::from(r.body))
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()),
+        Ok(Err((code, msg))) => (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY), Json(json!({"error": msg}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
 }
 
 // ------------------------------------------------------------------ websocket
