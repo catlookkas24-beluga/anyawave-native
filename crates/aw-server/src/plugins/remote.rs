@@ -20,7 +20,7 @@ use std::{
 
 pub const PROTOCOL: &str = "aw-plugin/1";
 /// names that belong to the built-in plugins
-const RESERVED: [&str; 8] = ["soundcloud", "youtube", "spotify", "applemusic", "deezer", "http", "audius", "remote"];
+const RESERVED: [&str; 9] = ["soundcloud", "youtube", "spotify", "applemusic", "deezer", "tidal", "http", "audius", "remote"];
 const MAX_PLUGINS: usize = 20;
 /// events waiting for one plugin; when it is full new events for that plugin are dropped (the server never waits)
 const QUEUE: usize = 256;
