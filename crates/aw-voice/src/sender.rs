@@ -55,6 +55,7 @@ pub struct VoiceSender {
     playing: bool,
     silence_left: u8,
     stall: u32,   // consecutive ticks with an empty buffer mid-track
+    enc_fail: u64, // consecutive frames dropped because DAVE encryption failed
 }
 
 impl VoiceSender {
@@ -62,15 +63,26 @@ impl VoiceSender {
     pub fn new(sock: UdpSocket, transport: Transport, rtp: Rtp, dave: Arc<Mutex<DaveCtx>>, slot: Arc<PlayerSlot>,
                events: UnboundedSender<VoiceEvent>, stats: Arc<FrameStats>, closed: Arc<AtomicBool>) -> Self {
         Self { sock, transport, rtp, dave, slot, events, stats, closed,
-               buf: Vec::with_capacity(1500), enc: Vec::with_capacity(1500), playing: false, silence_left: 0, stall: 0 }
+               buf: Vec::with_capacity(1500), enc: Vec::with_capacity(1500), playing: false, silence_left: 0, stall: 0, enc_fail: 0 }
     }
 
     fn send_opus(&mut self, opus: &[u8]) {
-        let ok = match self.dave.lock() {
-            Ok(mut d) => d.encrypt(opus, &mut self.enc).is_ok(),
-            Err(_) => false,
+        let res = match self.dave.lock() {
+            Ok(mut d) => d.encrypt(opus, &mut self.enc),
+            Err(_) => Err("DAVE state lock is poisoned".to_string()),
         };
-        if !ok { return; }
+        if let Err(e) = res {
+            // used to be silent: the player looked "playing" while no sound left the server
+            self.enc_fail += 1;
+            if self.enc_fail == 1 || self.enc_fail % 500 == 0 {
+                tracing::warn!("voice sender: DAVE could not encrypt an audio frame: {e} ({} frames dropped in a row)", self.enc_fail);
+            }
+            return;
+        }
+        if self.enc_fail > 0 {
+            tracing::info!("voice sender: DAVE encryption works again after {} dropped frames", self.enc_fail);
+            self.enc_fail = 0;
+        }
         let header = self.rtp.header();
         self.transport.seal(&header, &self.enc, &mut self.buf);
         let _ = self.sock.send(&self.buf);
