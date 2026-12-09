@@ -64,6 +64,37 @@ pub fn connect(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<Playe
     h
 }
 
+/// "wss://C-ABC.discord.media:2096/?v=4 " -> ("c-abc.discord.media", Some(2096)). Only a plain host name and an
+/// optional port are accepted, so nothing else can ever end up inside the connect URL.
+fn normalize_endpoint(raw: &str) -> Result<(String, Option<u16>), String> {
+    let mut s = raw.trim();
+    for scheme in ["wss://", "ws://", "https://", "http://"] {
+        if let Some(rest) = s.strip_prefix(scheme) { s = rest; break; }
+    }
+    let s = s.split(['/', '?', '#']).next().unwrap_or("").trim_end_matches('.');
+    if s.is_empty() { return Err("empty voice endpoint".to_string()); }
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, pt)) => (h, Some(pt.parse::<u16>().map_err(|_| format!("voice endpoint has an invalid port '{pt}'"))?)),
+        None => (s, None),
+    };
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return Err("voice endpoint is not a valid host name".to_string());
+    }
+    Ok((host, port))
+}
+
+/// Addresses to try, in order. The address exactly as Discord gave it comes first. A refused handshake on a custom
+/// port is retried once on the default port. Port 80 is plain HTTP, a secure websocket never works there.
+fn endpoint_candidates(host: &str, port: Option<u16>) -> Vec<String> {
+    match port {
+        Some(pt) if pt != 80 && pt != 443 => vec![format!("{host}:{pt}"), host.to_string()],
+        _ => vec![host.to_string()],
+    }
+}
+
+fn conn_closed(h: &VoiceHandle) -> bool { h.closed.load(Relaxed) }
+
 struct Conn {
     tx: Tx,
     p: VoiceParams,
@@ -82,12 +113,31 @@ struct Conn {
 enum Ev { Stop, Beat, Msg(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>) }
 
 async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerSlot>, events: UnboundedSender<VoiceEvent>, h: VoiceHandle) -> Result<(), Fail> {
-    // FIX: keep the port. Discord's voice endpoint looks like "c-mad01-9952e77e.discord.media:2096".
-    // The old code cut the port off (`.split(':').next()`), so the socket went to :443, which does not know
-    // this session -> close code 4006 "Session is no longer valid" on every identify.
-    let host = p.endpoint.trim_start_matches("wss://").split('/').next().unwrap_or("").to_string();
-    if host.is_empty() { return Err((1006u16, "connect: empty voice endpoint".to_string())); }
-    let (ws, _) = connect_async(format!("wss://{host}/?v=8")).await.map_err(|e| (1006u16, format!("connect: {e}")))?;
+    // The endpoint is "c-mad01-9952e77e.discord.media:2096" (the port is part of the address and must be kept: the
+    // port-less address reaches another server that does not know this session -> close code 4006).
+    // Clients sometimes send it with a scheme, a path or odd spacing, so it is cleaned first.
+    let (host, port) = normalize_endpoint(&p.endpoint).map_err(|e| (1006u16, format!("connect: {e}")))?;
+    let mut ws_and_host = None;
+    let mut last_error = String::new();
+    for url_host in endpoint_candidates(&host, port) {
+        let url = format!("wss://{url_host}/?v=8");
+        match connect_async(url.as_str()).await {
+            Ok((ws, _)) => { ws_and_host = Some((ws, url_host)); break; }
+            Err(e) => {
+                // an HTTP answer (404, 403 ...) can carry a hint in its body: log a short, clean preview
+                let preview = match &e {
+                    tokio_tungstenite::tungstenite::Error::Http(r) => r.body().as_ref().map(|b| {
+                        String::from_utf8_lossy(b).chars().filter(|c| !c.is_control()).take(160).collect::<String>()
+                    }).filter(|t| !t.is_empty()).map(|t| format!(" body: {t}")).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                tracing::warn!("voice[{}] websocket to {url_host} failed: {e}{preview}", p.guild_id);
+                last_error = format!("connect: {e} ({url_host})");
+            }
+        }
+        if conn_closed(&h) { return Ok(()); }
+    }
+    let Some((ws, host)) = ws_and_host else { return Err((1006u16, last_error)) };
     tracing::info!("voice[{}] websocket connected to {host}", p.guild_id);
     let (tx, mut rx) = ws.split();
     let notify = h.notify.clone();
@@ -303,5 +353,34 @@ impl Conn {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoints_are_cleaned() {
+        assert_eq!(normalize_endpoint("c-mad01-9952e77e.discord.media:2096"), Ok(("c-mad01-9952e77e.discord.media".into(), Some(2096))));
+        assert_eq!(normalize_endpoint("sweetwater-12345.discord.media:2048"), Ok(("sweetwater-12345.discord.media".into(), Some(2048))));
+        assert_eq!(normalize_endpoint("  wss://C-ABC.discord.media:2096/?v=4 "), Ok(("c-abc.discord.media".into(), Some(2096))));
+        assert_eq!(normalize_endpoint("https://us-east1234.discord.media/"), Ok(("us-east1234.discord.media".into(), None)));
+        assert_eq!(normalize_endpoint("us-east1234.discord.media."), Ok(("us-east1234.discord.media".into(), None)));
+    }
+
+    #[test]
+    fn bad_endpoints_are_refused() {
+        for bad in ["", "   ", "wss://", "host:abc", "ho st.discord.media", "a@evil.example", "host:99999", "evil.example\\x", ":2096"] {
+            assert!(normalize_endpoint(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_given_address_is_tried_first_then_the_default_port() {
+        assert_eq!(endpoint_candidates("a.discord.media", Some(2096)), vec!["a.discord.media:2096", "a.discord.media"]);
+        assert_eq!(endpoint_candidates("a.discord.media", Some(443)), vec!["a.discord.media"]);
+        assert_eq!(endpoint_candidates("a.discord.media", Some(80)), vec!["a.discord.media"]);
+        assert_eq!(endpoint_candidates("a.discord.media", None), vec!["a.discord.media"]);
     }
 }
