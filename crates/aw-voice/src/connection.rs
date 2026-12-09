@@ -64,33 +64,62 @@ pub fn connect(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<Playe
     h
 }
 
-/// "wss://C-ABC.discord.media:2096/?v=4 " -> ("c-abc.discord.media", Some(2096)). Only a plain host name and an
-/// optional port are accepted, so nothing else can ever end up inside the connect URL.
-fn normalize_endpoint(raw: &str) -> Result<(String, Option<u16>), String> {
+/// a voice endpoint split into its parts
+#[derive(Debug, PartialEq)]
+struct Endpoint {
+    host: String,
+    port: Option<u16>,
+    /// "" or "/123456" (leading slash, no trailing slash, no query)
+    path: String,
+}
+
+/// "wss://C-ABC.discord.media:443/123?v=4 " -> host "c-abc.discord.media", port 443, path "/123".
+/// Only a plain host name, an optional port and a plain path are accepted, so nothing else can ever end up inside
+/// the connect URL.
+fn normalize_endpoint(raw: &str) -> Result<Endpoint, String> {
     let mut s = raw.trim();
     for scheme in ["wss://", "ws://", "https://", "http://"] {
         if let Some(rest) = s.strip_prefix(scheme) { s = rest; break; }
     }
-    let s = s.split(['/', '?', '#']).next().unwrap_or("").trim_end_matches('.');
-    if s.is_empty() { return Err("empty voice endpoint".to_string()); }
-    let (host, port) = match s.rsplit_once(':') {
+    let s = s.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match s.find('/') {
+        Some(i) => (&s[..i], s[i..].trim_end_matches('/')),
+        None => (s, ""),
+    };
+    let authority = authority.trim_end_matches('.');
+    if authority.is_empty() { return Err("empty voice endpoint".to_string()); }
+    let (host, port) = match authority.rsplit_once(':') {
         Some((h, pt)) => (h, Some(pt.parse::<u16>().map_err(|_| format!("voice endpoint has an invalid port '{pt}'"))?)),
-        None => (s, None),
+        None => (authority, None),
     };
     let host = host.to_ascii_lowercase();
     if host.is_empty() || host.len() > 253 || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
         return Err("voice endpoint is not a valid host name".to_string());
     }
-    Ok((host, port))
+    if path.len() > 200 || path.contains("..") || !path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~')) {
+        return Err("voice endpoint has a path that is not valid".to_string());
+    }
+    Ok(Endpoint { host, port, path: path.to_string() })
 }
 
-/// Addresses to try, in order. The address exactly as Discord gave it comes first. A refused handshake on a custom
-/// port is retried once on the default port. Port 80 is plain HTTP, a secure websocket never works there.
-fn endpoint_candidates(host: &str, port: Option<u16>) -> Vec<String> {
-    match port {
-        Some(pt) if pt != 80 && pt != 443 => vec![format!("{host}:{pt}"), host.to_string()],
-        _ => vec![host.to_string()],
+/// URLs to try, in order. The address exactly as Discord gave it comes first (port and path kept). A refused
+/// handshake on a custom port is retried once on the default port. Port 80 is plain HTTP: a secure websocket never
+/// works there. With a path, the form `<path>/?v=8` (what Discord's own client sends) is tried before `<path>?v=8`.
+fn endpoint_urls(e: &Endpoint) -> Vec<String> {
+    let hosts: Vec<String> = match e.port {
+        Some(pt) if pt != 80 && pt != 443 => vec![format!("{}:{pt}", e.host), e.host.clone()],
+        _ => vec![e.host.clone()],
+    };
+    let mut out = Vec::new();
+    for h in hosts {
+        if e.path.is_empty() {
+            out.push(format!("wss://{h}/?v=8"));
+        } else {
+            out.push(format!("wss://{h}{}/?v=8", e.path));
+            out.push(format!("wss://{h}{}?v=8", e.path));
+        }
     }
+    out
 }
 
 fn conn_closed(h: &VoiceHandle) -> bool { h.closed.load(Relaxed) }
@@ -113,16 +142,16 @@ struct Conn {
 enum Ev { Stop, Beat, Msg(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>) }
 
 async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerSlot>, events: UnboundedSender<VoiceEvent>, h: VoiceHandle) -> Result<(), Fail> {
-    // The endpoint is "c-mad01-9952e77e.discord.media:2096" (the port is part of the address and must be kept: the
-    // port-less address reaches another server that does not know this session -> close code 4006).
-    // Clients sometimes send it with a scheme, a path or odd spacing, so it is cleaned first.
-    let (host, port) = normalize_endpoint(&p.endpoint).map_err(|e| (1006u16, format!("connect: {e}")))?;
+    // Discord's endpoint is "host[:port][/path]": since 2026-12 it carries a PATH, for example
+    // "enam.discord.media:443/<channel id>". The URL is wss://<endpoint>/?v=8 with the endpoint taken WHOLE:
+    // cutting the path off answers HTTP 404. The port is kept too (the port-less address reaches another server
+    // that does not know this session -> close code 4006). Clients may add a scheme or a query, so it is cleaned first.
+    let ep = normalize_endpoint(&p.endpoint).map_err(|e| (1006u16, format!("connect: {e}")))?;
     let mut ws_and_host = None;
     let mut last_error = String::new();
-    for url_host in endpoint_candidates(&host, port) {
-        let url = format!("wss://{url_host}/?v=8");
+    for url in endpoint_urls(&ep) {
         match connect_async(url.as_str()).await {
-            Ok((ws, _)) => { ws_and_host = Some((ws, url_host)); break; }
+            Ok((ws, _)) => { ws_and_host = Some((ws, url)); break; }
             Err(e) => {
                 // an HTTP answer (404, 403 ...) can carry a hint in its body: log a short, clean preview
                 let preview = match &e {
@@ -131,8 +160,8 @@ async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerS
                     }).filter(|t| !t.is_empty()).map(|t| format!(" body: {t}")).unwrap_or_default(),
                     _ => String::new(),
                 };
-                tracing::warn!("voice[{}] websocket to {url_host} failed: {e}{preview}", p.guild_id);
-                last_error = format!("connect: {e} ({url_host})");
+                tracing::warn!("voice[{}] websocket to {url} failed: {e}{preview}", p.guild_id);
+                last_error = format!("connect: {e} ({url})");
             }
         }
         if conn_closed(&h) { return Ok(()); }
@@ -143,7 +172,7 @@ async fn run(p: VoiceParams, shard: Sender<Box<dyn Tickable>>, slot: Arc<PlayerS
     let notify = h.notify.clone();
     let dave = Arc::new(Mutex::new(DaveCtx::new(p.user_id, p.channel_id)));
     let mut conn = Conn { tx, p: p.clone(), shard, slot, events, h, seq: -1, ssrc: 0, sock: None, hb_sent: None, hb_ms: None, dave };
-    conn.send_json(identify(p.guild_id, p.user_id, &p.session_id, &p.token)).await?;
+    conn.send_json(identify(p.guild_id, p.channel_id, p.user_id, &p.session_id, &p.token)).await?;
 
     let mut hb: Option<tokio::time::Interval> = None;
     loop {
@@ -360,27 +389,37 @@ impl Conn {
 mod tests {
     use super::*;
 
+    fn ep(host: &str, port: Option<u16>, path: &str) -> Endpoint { Endpoint { host: host.into(), port, path: path.into() } }
+
     #[test]
-    fn endpoints_are_cleaned() {
-        assert_eq!(normalize_endpoint("c-mad01-9952e77e.discord.media:2096"), Ok(("c-mad01-9952e77e.discord.media".into(), Some(2096))));
-        assert_eq!(normalize_endpoint("sweetwater-12345.discord.media:2048"), Ok(("sweetwater-12345.discord.media".into(), Some(2048))));
-        assert_eq!(normalize_endpoint("  wss://C-ABC.discord.media:2096/?v=4 "), Ok(("c-abc.discord.media".into(), Some(2096))));
-        assert_eq!(normalize_endpoint("https://us-east1234.discord.media/"), Ok(("us-east1234.discord.media".into(), None)));
-        assert_eq!(normalize_endpoint("us-east1234.discord.media."), Ok(("us-east1234.discord.media".into(), None)));
+    fn endpoints_are_cleaned_and_keep_their_path() {
+        assert_eq!(normalize_endpoint("c-mad01-9952e77e.discord.media:2096"), Ok(ep("c-mad01-9952e77e.discord.media", Some(2096), "")));
+        assert_eq!(normalize_endpoint("sweetwater-12345.discord.media:2048"), Ok(ep("sweetwater-12345.discord.media", Some(2048), "")));
+        // since 2026-12: the endpoint carries a path (the channel id)
+        assert_eq!(normalize_endpoint("enam.discord.media:443/1564227670806364345"), Ok(ep("enam.discord.media", Some(443), "/1564227670806364345")));
+        assert_eq!(normalize_endpoint("enam.discord.media/123/"), Ok(ep("enam.discord.media", None, "/123")));
+        assert_eq!(normalize_endpoint("  wss://C-ABC.discord.media:2096/77?v=4#x "), Ok(ep("c-abc.discord.media", Some(2096), "/77")));
+        assert_eq!(normalize_endpoint("https://us-east1234.discord.media/"), Ok(ep("us-east1234.discord.media", None, "")));
+        assert_eq!(normalize_endpoint("us-east1234.discord.media."), Ok(ep("us-east1234.discord.media", None, "")));
     }
 
     #[test]
     fn bad_endpoints_are_refused() {
-        for bad in ["", "   ", "wss://", "host:abc", "ho st.discord.media", "a@evil.example", "host:99999", "evil.example\\x", ":2096"] {
+        for bad in ["", "   ", "wss://", "host:abc", "ho st.discord.media", "a@evil.example", "host:99999", ":2096",
+                    "enam.discord.media/../x", "enam.discord.media/a b", "enam.discord.media/%2e%2e", "enam.discord.media/a\\b"] {
             assert!(normalize_endpoint(bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
-    fn the_given_address_is_tried_first_then_the_default_port() {
-        assert_eq!(endpoint_candidates("a.discord.media", Some(2096)), vec!["a.discord.media:2096", "a.discord.media"]);
-        assert_eq!(endpoint_candidates("a.discord.media", Some(443)), vec!["a.discord.media"]);
-        assert_eq!(endpoint_candidates("a.discord.media", Some(80)), vec!["a.discord.media"]);
-        assert_eq!(endpoint_candidates("a.discord.media", None), vec!["a.discord.media"]);
+    fn urls_keep_the_path_and_try_the_default_port_second() {
+        // the 2026-12 endpoint: the path must be in the URL, otherwise Discord answers 404
+        assert_eq!(endpoint_urls(&ep("enam.discord.media", Some(443), "/123")),
+                   vec!["wss://enam.discord.media/123/?v=8", "wss://enam.discord.media/123?v=8"]);
+        assert_eq!(endpoint_urls(&ep("a.discord.media", Some(2096), "")), vec!["wss://a.discord.media:2096/?v=8", "wss://a.discord.media/?v=8"]);
+        assert_eq!(endpoint_urls(&ep("a.discord.media", Some(2096), "/9")),
+                   vec!["wss://a.discord.media:2096/9/?v=8", "wss://a.discord.media:2096/9?v=8", "wss://a.discord.media/9/?v=8", "wss://a.discord.media/9?v=8"]);
+        assert_eq!(endpoint_urls(&ep("a.discord.media", Some(80), "")), vec!["wss://a.discord.media/?v=8"]);
+        assert_eq!(endpoint_urls(&ep("a.discord.media", None, "")), vec!["wss://a.discord.media/?v=8"]);
     }
 }
