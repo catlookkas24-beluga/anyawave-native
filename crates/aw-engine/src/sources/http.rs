@@ -4,7 +4,8 @@
 //! Robustness: a background thread reads the body ahead of the decoder (about 1 MiB), so a short network hiccup
 //! no longer drains the audio buffer (= stutter). If the connection breaks or the server cuts the body short, the
 //! thread reconnects with `Range: bytes=<position>-` (up to 4 tries with a growing pause) and carries on.
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -185,4 +186,295 @@ impl Seek for HttpSource {
 impl MediaSource for HttpSource {
     fn is_seekable(&self) -> bool { self.seekable }
     fn byte_len(&self) -> Option<u64> { self.len }
+}
+
+// ------------------------------------------------------------------ live radio streams
+// A radio station is an endless download: no length, no seeking, and it must keep playing when the connection drops.
+// Differences to `HttpSource`: no Range header, a neutral User-Agent (SHOUTcast 1 answers a browser User-Agent with
+// its HTML status page), "ICY 200 OK" answers (SHOUTcast 1, not valid HTTP, ureq refuses them) and automatic
+// reconnects with a growing pause.
+
+const LIVE_UA: &str = "AnyaWave/1.0";
+const LIVE_WAITS_MS: [u64; 6] = [300, 800, 1500, 3000, 6000, 10000];
+const MAX_ICY_REDIRECTS: usize = 3;
+
+fn live_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(20))
+        .user_agent(LIVE_UA)
+        .build()
+}
+
+/// Refuse answers that are certainly not an audio stream (a web page, a playlist, a video stream).
+fn check_content_type(ct: &str) -> Result<(), String> {
+    let ct = ct.trim().to_ascii_lowercase();
+    let ct = ct.split(';').next().unwrap_or("").trim();
+    match ct {
+        "text/html" | "application/xhtml+xml" => Err("the address is a web page, not an audio stream".to_string()),
+        "audio/x-mpegurl" | "audio/mpegurl" | "application/x-mpegurl" | "application/vnd.apple.mpegurl" | "audio/x-scpls" | "application/pls+xml" =>
+            Err("the address is a playlist (HLS or .pls/.m3u), not a direct audio stream".to_string()),
+        _ if ct.starts_with("video/") => Err("the address is a video stream".to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// "http://host:8000/stream?x=1" -> ("host:8000", "host", 8000, "/stream?x=1")
+fn split_http_url(url: &str) -> Option<(String, String, u16, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') { Some(i) => (&rest[..i], rest[i..].to_string()), None => (rest, "/".to_string()) };
+    if authority.is_empty() || authority.contains('@') { return None; }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()?),
+        None => (authority.to_string(), 80),
+    };
+    if host.is_empty() { return None; }
+    Some((authority.to_string(), host, port, path))
+}
+
+/// Minimal client for servers that answer "ICY 200 OK" (or plain HTTP) over http://. Follows up to 3 redirects.
+fn open_icy(url: &str) -> Result<Body, String> {
+    let mut url = url.to_string();
+    for _ in 0..=MAX_ICY_REDIRECTS {
+        let (authority, host, port, path) = split_http_url(&url).ok_or("icy: not a plain http:// address")?;
+        let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("icy: cannot resolve {host} ({e})"))?
+            .next().ok_or_else(|| format!("icy: no address for {host}"))?;
+        let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| format!("icy: connect failed ({e})"))?;
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(20)));
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(10)));
+        let req = format!("GET {path} HTTP/1.0\r\nHost: {authority}\r\nUser-Agent: {LIVE_UA}\r\nAccept: */*\r\nIcy-MetaData: 0\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).map_err(|e| format!("icy: request failed ({e})"))?;
+        let mut rd = BufReader::new(sock);
+        let mut status = String::new();
+        rd.read_line(&mut status).map_err(|e| format!("icy: no answer ({e})"))?;
+        let code: u16 = status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| "icy: unreadable answer".to_string())?;
+        let (mut content_type, mut location) = (String::new(), None::<String>);
+        let mut header_bytes = 0usize;
+        loop {
+            let mut line = String::new();
+            let n = rd.read_line(&mut line).map_err(|e| format!("icy: broken answer ({e})"))?;
+            header_bytes += n;
+            if n == 0 || header_bytes > 16 * 1024 { return Err("icy: the answer has no end of headers".to_string()); }
+            let l = line.trim();
+            if l.is_empty() { break; }
+            if let Some((k, v)) = l.split_once(':') {
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "content-type" => content_type = v.trim().to_string(),
+                    "location" => location = Some(v.trim().to_string()),
+                    _ => {}
+                }
+            }
+        }
+        if (301..=308).contains(&code) {
+            url = location.filter(|l| l.starts_with("http://")).ok_or("icy: redirect to an address that is not plain http://")?;
+            continue;
+        }
+        if code != 200 { return Err(format!("icy: HTTP {code}")); }
+        check_content_type(&content_type)?;
+        return Ok(Box::new(rd));
+    }
+    Err("icy: too many redirects".to_string())
+}
+
+/// One connection to a live stream: the body to read from.
+fn open_live_body(agent: &ureq::Agent, url: &str) -> Result<Body, String> {
+    match agent.get(url).call() {
+        Ok(r) => {
+            check_content_type(r.header("Content-Type").unwrap_or(""))?;
+            Ok(r.into_reader())
+        }
+        Err(ureq::Error::Status(c, _)) => Err(format!("http: HTTP {c}")),
+        Err(ureq::Error::Transport(t)) => {
+            if t.kind() == ureq::ErrorKind::BadStatus && url.starts_with("http://") { open_icy(url) } else { Err(format!("http: {t}")) }
+        }
+    }
+}
+
+/// pause before the next reconnect; false = give up (too many failures in a row, or the reader was dropped)
+fn wait_live(fails: &mut usize, stop: &AtomicBool) -> bool {
+    if *fails >= LIVE_WAITS_MS.len() || stop.load(Relaxed) { return false; }
+    std::thread::sleep(Duration::from_millis(LIVE_WAITS_MS[*fails]));
+    *fails += 1;
+    true
+}
+
+fn spawn_live(agent: ureq::Agent, url: String, first: Body) -> io::Result<Ahead> {
+    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(AHEAD_CHUNKS);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    std::thread::Builder::new().name("aw-live".into()).stack_size(512 * 1024).spawn(move || {
+        let mut rd: Option<Body> = Some(first);
+        let mut fails = 0usize;      // failures in a row: reset as soon as audio arrives again
+        loop {
+            if stop2.load(Relaxed) { return; }
+            if rd.is_none() {
+                match open_live_body(&agent, &url) {
+                    Ok(b) => rd = Some(b),
+                    Err(e) => {
+                        if !wait_live(&mut fails, &stop2) { let _ = tx.send(Err(io::Error::new(io::ErrorKind::Other, e))); return; }
+                        continue;
+                    }
+                }
+            }
+            let mut buf = vec![0u8; CHUNK];
+            let res = match rd.as_mut() { Some(r) => r.read(&mut buf), None => continue };
+            match res {
+                Ok(0) | Err(_) => {
+                    // a station never ends: the connection broke, open it again
+                    rd = None;
+                    if !wait_live(&mut fails, &stop2) { return; }
+                }
+                Ok(n) => {
+                    fails = 0;
+                    buf.truncate(n);
+                    if tx.send(Ok(buf)).is_err() { return; }               // reader dropped (track change)
+                }
+            }
+        }
+    })?;
+    Ok(Ahead { rx: Mutex::new(rx), stop, cur: Vec::new(), off: 0, done: false })
+}
+
+/// A live radio stream (endless, not seekable, reconnects by itself).
+pub struct LiveSource {
+    ahead: Ahead,
+}
+
+impl LiveSource {
+    pub fn open(url: &str) -> Result<Self, String> {
+        let agent = live_agent();
+        // first connection: 2 retries for network errors / 429 / 5xx, so a hiccup does not fail the track
+        let mut fails = 0usize;
+        let first = loop {
+            match open_live_body(&agent, url) {
+                Ok(b) => break b,
+                Err(e) => {
+                    let transient = e.contains("HTTP 429") || e.contains("HTTP 5") || e.starts_with("http: ") && !e.contains("HTTP 4") || e.starts_with("icy: connect") || e.starts_with("icy: cannot resolve");
+                    if !transient || fails >= 2 { return Err(e); }
+                    std::thread::sleep(Duration::from_millis(WAITS_MS[fails]));
+                    fails += 1;
+                }
+            }
+        };
+        let ahead = spawn_live(agent, url.to_string(), first).map_err(|e| format!("http: cannot start the download thread: {e}"))?;
+        Ok(LiveSource { ahead })
+    }
+}
+
+impl Read for LiveSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.ahead.read(buf) }
+}
+
+impl Seek for LiveSource {
+    fn seek(&mut self, _to: SeekFrom) -> io::Result<u64> { Err(io::Error::new(io::ErrorKind::Unsupported, "a live stream is not seekable")) }
+}
+
+impl MediaSource for LiveSource {
+    fn is_seekable(&self) -> bool { false }
+    fn byte_len(&self) -> Option<u64> { None }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// serves each given response to one connection, in order; afterwards the port stays closed
+    fn serve(responses: Vec<Vec<u8>>) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for r in responses {
+                let Ok((mut s, _)) = l.accept() else { return };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(&r);
+                let _ = s.flush();
+            }
+        });
+        port
+    }
+
+    /// ureq connects first and refuses the ICY status line, then our own client connects again
+    fn serve_icy(r: Vec<u8>) -> u16 { serve(vec![r.clone(), r]) }
+
+    fn read_n(src: &mut LiveSource, n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64];
+        while out.len() < n {
+            let k = src.read(&mut buf).unwrap();
+            if k == 0 { break; }
+            out.extend_from_slice(&buf[..k]);
+        }
+        out
+    }
+
+    #[test]
+    fn an_icy_200_answer_is_played() {
+        let port = serve_icy(b"ICY 200 OK\r\nicy-name:Test\r\nContent-Type: audio/mpeg\r\n\r\nABCDEFGH".to_vec());
+        let mut s = LiveSource::open(&format!("http://127.0.0.1:{port}/live")).unwrap();
+        assert_eq!(read_n(&mut s, 8), b"ABCDEFGH");
+        assert!(!s.is_seekable());
+        assert_eq!(s.byte_len(), None);
+        assert!(s.seek(SeekFrom::Start(0)).is_err());
+    }
+
+    #[test]
+    fn a_normal_http_answer_is_played() {
+        let port = serve(vec![b"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n12345678".to_vec()]);
+        let mut s = LiveSource::open(&format!("http://127.0.0.1:{port}/x.mp3")).unwrap();
+        assert_eq!(read_n(&mut s, 8), b"12345678");
+    }
+
+    #[test]
+    fn web_pages_playlists_and_errors_are_refused() {
+        let port = serve(vec![b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<html>".to_vec()]);
+        let e = LiveSource::open(&format!("http://127.0.0.1:{port}/")).err().unwrap();
+        assert!(e.contains("web page"), "{e}");
+        let port = serve_icy(b"ICY 200 OK\r\nContent-Type: audio/x-scpls\r\n\r\n[playlist]".to_vec());
+        let e = LiveSource::open(&format!("http://127.0.0.1:{port}/")).err().unwrap();
+        assert!(e.contains("playlist"), "{e}");
+        let port = serve(vec![b"HTTP/1.0 404 Not Found\r\n\r\n".to_vec()]);
+        let e = LiveSource::open(&format!("http://127.0.0.1:{port}/")).err().unwrap();
+        assert!(e.contains("404"), "{e}");
+    }
+
+    #[test]
+    fn an_icy_redirect_is_followed() {
+        let target = serve_icy(b"ICY 200 OK\r\nContent-Type: audio/aacp\r\n\r\nZZZZ".to_vec());
+        let first = serve_icy(format!("ICY 302 Found\r\nLocation: http://127.0.0.1:{target}/real\r\n\r\n").into_bytes());
+        let mut s = LiveSource::open(&format!("http://127.0.0.1:{first}/go")).unwrap();
+        assert_eq!(read_n(&mut s, 4), b"ZZZZ");
+    }
+
+    #[test]
+    fn the_stream_reconnects_when_the_server_drops_it() {
+        // first connection: 4 bytes, then the server closes. The player must reconnect and carry on.
+        let port = serve(vec![
+            b"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\nAAAA".to_vec(),
+            b"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\nBBBB".to_vec(),
+        ]);
+        let mut s = LiveSource::open(&format!("http://127.0.0.1:{port}/live")).unwrap();
+        assert_eq!(read_n(&mut s, 8), b"AAAABBBB");
+    }
+
+    #[test]
+    fn urls_are_split() {
+        assert_eq!(split_http_url("http://h:8000/a?b=1"), Some(("h:8000".into(), "h".into(), 8000, "/a?b=1".into())));
+        assert_eq!(split_http_url("http://h"), Some(("h".into(), "h".into(), 80, "/".into())));
+        assert_eq!(split_http_url("https://h/"), None);
+        assert_eq!(split_http_url("http://u:p@h/"), None);
+        assert_eq!(split_http_url("http:///x"), None);
+    }
+
+    #[test]
+    fn content_types_are_checked() {
+        assert!(check_content_type("audio/mpeg").is_ok());
+        assert!(check_content_type("audio/aacp").is_ok());
+        assert!(check_content_type("application/ogg").is_ok());
+        assert!(check_content_type("").is_ok());
+        assert!(check_content_type("text/html; charset=utf-8").is_err());
+        assert!(check_content_type("Application/Vnd.Apple.Mpegurl").is_err());
+        assert!(check_content_type("video/mp2t").is_err());
+    }
 }
